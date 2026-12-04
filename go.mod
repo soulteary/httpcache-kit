@@ -4,8 +4,8 @@ go 1.27.4
 
 require (
 	github.com/prometheus/client_golang v1.25.0
-	github.com/soulteary/logger-kit/v3 v3.0.7
-	github.com/soulteary/metrics-kit/v3 v3.0.7
+	github.com/soulteary/logger-kit/v3 v3.0.8
+	github.com/soulteary/metrics-kit/v3 v3.0.8
 	github.com/soulteary/vfs-kit v1.4.7
 )
 
