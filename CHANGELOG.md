@@ -10,6 +10,14 @@ also changes the module path. The current one is
 
 ## [Unreleased]
 
+## [4.1.7] — 2026-12-05
+
+### Fixed
+
+- Forward informational responses such as 103 Early Hints while waiting for
+  the final response. Cache admission and revalidation use the final status
+  and headers. A cache hit replays only the stored response.
+
 ## [4.1.5] — 2026-11-24
 
 ### Changed

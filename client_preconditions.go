@@ -32,6 +32,10 @@ func newClientPreconditionWriter(w http.ResponseWriter, req *http.Request) http.
 }
 func (w *clientPreconditionWriter) Header() http.Header { return w.header }
 func (w *clientPreconditionWriter) WriteHeader(status int) {
+	if isInformational(status) {
+		writeInformational(w.ResponseWriter, status, w.header)
+		return
+	}
 	header := w.header
 	// Evaluate the client's conditions for every successful response, including
 	// bodyless 204/205 responses. Redirects and errors take precedence (RFC 9110

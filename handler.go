@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -231,7 +232,6 @@ func (h *Handler) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 
 	if !cReq.isCacheable() {
 		h.debugf("request not cacheable")
-		rw.Header().Set(CacheHeader, "SKIP")
 		if h.metrics != nil {
 			h.metricsRef().RecordCacheSkip()
 		}
@@ -561,7 +561,7 @@ func (h *Handler) needsValidation(res *Resource, r *cacheRequest) bool {
 
 // pipeUpstream makes the request via the upstream handler, the response is not stored or modified
 func (h *Handler) pipeUpstream(w http.ResponseWriter, r *cacheRequest) {
-	rw, err := newResponseStreamer(w)
+	rw, err := newResponseStreamer(w, "SKIP")
 	if err != nil {
 		h.debugf("error creating response streamer: %v", err)
 		w.Header().Set(CacheHeader, "SKIP")
@@ -623,7 +623,7 @@ func (h *Handler) passUpstream(w http.ResponseWriter, r *cacheRequest, complete 
 }
 
 func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest, complete func(), upstream http.Handler, startedAt time.Time) {
-	rw, err := newResponseStreamer(w)
+	rw, err := newResponseStreamer(w, "MISS")
 	if err != nil {
 		defer callComplete(complete)
 		h.debugf("error creating response streamer: %v", err)
@@ -653,7 +653,6 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 
 	t := startedAt
 	h.debugf("passing request upstream")
-	rw.Header().Set(CacheHeader, "MISS")
 
 	go func() {
 		upstream.ServeHTTP(rw, r.Request)
@@ -1510,10 +1509,12 @@ func (r *cacheRequest) isCacheable() bool {
 	return true
 }
 
-func newResponseStreamer(w http.ResponseWriter) (*responseStreamer, error) {
+func newResponseStreamer(w http.ResponseWriter, cacheStatus string) (*responseStreamer, error) {
 	pr, pw := io.Pipe()
+	w.Header().Set(CacheHeader, cacheStatus)
 	return &responseStreamer{
 		ResponseWriter: w,
+		cacheStatus:    cacheStatus,
 		pipeReader:     pr,
 		pipeWriter:     pw,
 		C:              make(chan struct{}),
@@ -1524,8 +1525,10 @@ func newResponseStreamer(w http.ResponseWriter) (*responseStreamer, error) {
 type responseStreamer struct {
 	StatusCode int
 	http.ResponseWriter
-	pipeReader *io.PipeReader
-	pipeWriter *io.PipeWriter
+	cacheStatus      string
+	sawInformational bool
+	pipeReader       *io.PipeReader
+	pipeWriter       *io.PipeWriter
 	// deferHeaders postpones the client commit until invalidation or staging
 	// admission has completed. State-changing responses use bufferedHeader.
 	deferHeaders   bool
@@ -1568,13 +1571,46 @@ func (rw *responseStreamer) WaitHeaders() {
 	}
 }
 
-// WriteHeader implements http.ResponseWriter. Safe if called more than once;
-// only the first call publishes the status and immutable header snapshot.
+// A 101 switches the connection's protocol and terminates the HTTP exchange.
+func isInformational(status int) bool {
+	return status >= 100 && status < 200 && status != http.StatusSwitchingProtocols
+}
+
+// Write a provisional header block without changing the wrapped writer's
+// live header map. net/http keeps that map across informational responses.
+func writeInformational(w http.ResponseWriter, status int, header http.Header) {
+	dst := w.Header()
+	saved := maps.Clone(dst)
+	// The streamer's live headers can be dst itself. The cache outcome
+	// describes the final response and does not belong in an interim block.
+	provisional := maps.Clone(header)
+	provisional.Del(CacheHeader)
+	clear(dst)
+	maps.Copy(dst, provisional)
+	w.WriteHeader(status)
+	clear(dst)
+	maps.Copy(dst, saved)
+}
+
+// Only a final response publishes the status to the cache or releases waiters.
 func (rw *responseStreamer) WriteHeader(status int) {
+	if isInformational(status) {
+		if !rw.committed.Load() {
+			writeInformational(rw.ResponseWriter, status, rw.Header())
+			rw.sawInformational = true
+		}
+		return
+	}
 	waitForCommit := false
 	rw.headerOnce.Do(func() {
 		rw.StatusCode = status
-		rw.responseHeader = rw.Header().Clone()
+		header := rw.Header()
+		if rw.sawInformational {
+			// ReverseProxy clears Header after each 1xx. X-Cache is local;
+			// all other fields follow the upstream handler's final header map.
+			header.Set(CacheHeader, rw.cacheStatus)
+		}
+		rw.responseHeader = header.Clone()
 		if rw.deferHeaders {
 			waitForCommit = true
 		} else {
