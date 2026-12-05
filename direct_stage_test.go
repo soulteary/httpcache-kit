@@ -327,6 +327,70 @@ func TestDirectStageFailedHeaderHoldsBodyAndCleanupRetries(t *testing.T) {
 	budget.assertReleased(t)
 }
 
+func TestDirectStageHeaderRenameRollbackRetainsReaderCharge(t *testing.T) {
+	for _, extra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("extra_reader=%t", extra), func(t *testing.T) {
+			budget := &featureBudget{limit: 8192}
+			c := directCache(t, t.TempDir(), budget)
+			const value = "body still readable after rollback"
+			body := sealedPackage(t, c, value)
+			stagePath := body.data.path
+			var last ReadSeekCloser = body
+			if extra {
+				r, err := body.OpenReader()
+				if err != nil {
+					t.Fatal(err)
+				}
+				last = r
+			}
+			t.Cleanup(func() { _ = last.Close() })
+			key := hashKey(directKey)
+			headerTarget := filepath.Join(c.diskRoot, headerPrefix, formatPrefix, key)
+			if err := os.MkdirAll(headerTarget, 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := c.Store(directResource(body), directKey)
+			var linkErr *os.LinkError
+			if !errors.As(err, &linkErr) || linkErr.New != headerTarget {
+				t.Fatalf("expected header rename failure, got %v", err)
+			}
+			bodyTarget := filepath.Join(c.diskRoot, bodyPrefix, formatPrefix, key)
+			for _, path := range []string{stagePath, bodyTarget} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("rollback left %q: %v", path, err)
+				}
+			}
+			if stats := c.Stats(); stats.ItemCount != 0 {
+				t.Fatalf("failed store admitted an entry: %+v", stats)
+			}
+			info, err := body.data.reader.Stat()
+			if err != nil || !os.SameFile(info, body.data.identity) || info.Sys().(*syscall.Stat_t).Nlink != 0 {
+				t.Fatalf("reader lost the unlinked body inode: %v, %v", info, err)
+			}
+			if extra {
+				if err := body.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			data, err := io.ReadAll(last)
+			if err != nil || string(data) != value || budget.used != int64(len(value)) {
+				t.Fatalf("retained body=%q, charge=%d, err=%v", data, budget.used, err)
+			}
+			if err := os.WriteFile(stagePath, []byte("unrelated"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := last.Close(); err != nil {
+				t.Fatal(err)
+			}
+			budget.assertReleased(t)
+			data, err = os.ReadFile(stagePath)
+			if err != nil || string(data) != "unrelated" {
+				t.Fatalf("closing reader changed a reused staging name: %q, %v", data, err)
+			}
+		})
+	}
+}
+
 func TestDirectStageUnavailable(t *testing.T) {
 	dir := t.TempDir()
 	config := func() *CacheConfig { return &CacheConfig{Integrity: IntegritySHA256, DirectStage: true} }
@@ -395,8 +459,7 @@ func TestDirectStageCrossVolume(t *testing.T) {
 	}
 }
 
-// Kill inside the transaction by observing the body/header lease release.
-// At that point its rename has succeeded and the next rename has not begun.
+// The header lease is released immediately after its rename.
 type directCrashBudget struct{ checkpoint StageKind }
 type directCrashLease struct{ kill bool }
 
@@ -432,10 +495,7 @@ func TestDirectStageCrashRecovery(t *testing.T) {
 		if err := c.Store(storedResource("OLD!"), directKey); err != nil {
 			t.Fatal(err)
 		}
-		switch phase {
-		case "body-rename":
-			b.checkpoint = StageHandlerBody
-		case "header-rename":
+		if phase == "header-rename" {
 			b.checkpoint = StageCacheHeader
 		}
 		w, err := c.NewDirectStage(t.Context(), dir, StageHandlerBody, b)
@@ -456,6 +516,22 @@ func TestDirectStageCrashRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		if phase == "seal" {
+			killDirectStageProcess()
+		}
+		if phase == "body-rename" {
+			// The body lease now survives this rename. Prepare the real pair
+			// and stop after the first operation of commitStagedLocked.
+			entry := &preparedCacheEntry{key: directKey, hashedKey: hashKey(directKey), storedAt: Clock()}
+			files, err := c.prepareStoreEntries(t.Context(), directResource(body), []*preparedCacheEntry{entry})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 2 || files[0] != entry.body || files[1] != entry.header {
+				t.Fatal("expected staged body and header in commit order")
+			}
+			if err := files[0].publishFile(); err != nil {
+				t.Fatal(err)
+			}
 			killDirectStageProcess()
 		}
 		if err = c.Store(directResource(body), directKey); err != nil {

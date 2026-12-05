@@ -292,11 +292,9 @@ func (d *directBodyFile) cleanupLocked() error {
 		err = d.reader.Close()
 		d.reader = nil
 	}
-	if d.path != "" {
-		d.path = ""
-		closeStageLease(d.lease)
-		d.lease = nil
-	}
+	d.path = ""
+	closeStageLease(d.lease)
+	d.lease = nil
 	if d.guard != nil {
 		err = errors.Join(err, d.guard.Close())
 		d.guard = nil
@@ -305,7 +303,15 @@ func (d *directBodyFile) cleanupLocked() error {
 }
 
 func (d *directBodyFile) publish(source, target string) error {
-	return d.guard.publish(source, target, d.identity)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.guard.publish(source, target, d.identity); err != nil {
+		return err
+	}
+	// The transaction now owns the target name. Readers still hold the same
+	// inode, including if rollback later unlinks it after a header failure.
+	d.path = ""
+	return nil
 }
 
 func (s *SealedBody) claim(target string) (*stagedEntry, error) {
@@ -327,14 +333,12 @@ func (s *SealedBody) claim(target string) (*stagedEntry, error) {
 	return &stagedEntry{tmpPath: d.path, target: target, direct: d}, nil
 }
 
-// finish releases the transaction's reference. Abandonment leaves the file
-// and its charge with any outstanding delivery readers. Rename has already
-// converted it into a persistent entry and can release its charge immediately.
+// finish releases the transaction's reference. A complete commit converts
+// the charge to persistent storage. On rollback the last reader releases it.
 func (d *directBodyFile) finish(published bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if published {
-		d.path = ""
 		closeStageLease(d.lease)
 		d.lease = nil
 	}
