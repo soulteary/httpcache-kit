@@ -7,6 +7,7 @@ require (
 	github.com/soulteary/logger-kit/v3 v3.0.9
 	github.com/soulteary/metrics-kit/v3 v3.0.9
 	github.com/soulteary/vfs-kit v1.4.7
+	golang.org/x/sys v0.50.0
 )
 
 require (
@@ -21,6 +22,5 @@ require (
 	github.com/prometheus/common v0.74.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/rs/zerolog v1.35.1 // indirect
-	golang.org/x/sys v0.50.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )

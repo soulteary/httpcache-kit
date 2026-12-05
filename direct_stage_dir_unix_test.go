@@ -4,6 +4,7 @@ package httpcache
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,39 @@ import (
 	"path/filepath"
 	"testing"
 )
+
+type directoryTestBudget struct {
+	featureBudget
+	dir string
+}
+
+func (b *directoryTestBudget) NewLeaseInDirectory(ctx context.Context, kind StageKind, dir string) (StagingLease, error) {
+	b.dir = dir
+	return b.NewLease(ctx, kind)
+}
+
+func TestDirectStageBudgetGetsPhysicalDirectoryAndOriginalKind(t *testing.T) {
+	root := t.TempDir()
+	budget := &directoryTestBudget{featureBudget: featureBudget{limit: 4096}}
+	c, err := NewDiskCacheWithConfig(root, &CacheConfig{Integrity: IntegritySHA256, DirectStage: true, StagingBudget: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	const kind StageKind = "download-verification"
+	candidate, err := c.(DirectStageProvider).NewDirectStage(t.Context(), root, kind, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = candidate.Close() }()
+	names, err := os.ReadDir(budget.dir)
+	if err != nil || len(names) != 1 {
+		t.Fatalf("physical directory %q: entries %v, error %v", budget.dir, names, err)
+	}
+	if budget.dir == root || len(budget.kinds) != 1 || budget.kinds[0] != kind {
+		t.Fatalf("unexpected lease directory %q, kinds %v", budget.dir, budget.kinds)
+	}
+}
 
 func TestDirectStageRecoveryRespectsLiveWriter(t *testing.T) {
 	const rootEnv = "HTTPCACHE_TEST_DIRECT_STAGE_WRITER_ROOT"

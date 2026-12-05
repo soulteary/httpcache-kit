@@ -306,20 +306,19 @@ func TestDirectStageFailedHeaderHoldsBodyAndCleanupRetries(t *testing.T) {
 	}
 	// Make deletion fail deterministically, including when running as root.
 	path := body.data.path
-	if err := os.Remove(path); err != nil {
+	if err := os.Rename(path, path+"-retained"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
-	blocker := filepath.Join(path, "nonempty")
-	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+	if err := os.WriteFile(path, []byte("another file"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := delivery.Close(); err == nil || budget.used != 3 {
 		t.Fatalf("lost charge on failed removal: %v, held=%d", err, budget.used)
 	}
-	if err := os.Remove(blocker); err != nil {
+	if got, err := os.ReadFile(path); err != nil || string(got) != "another file" {
+		t.Fatalf("unrelated stage removed: %q %v", got, err)
+	}
+	if err := os.Rename(path+"-retained", path); err != nil {
 		t.Fatal(err)
 	}
 	if err := delivery.Close(); err != nil {

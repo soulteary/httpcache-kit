@@ -491,7 +491,11 @@ func (c *cache) commitStagedLocked(entries ...*stagedEntry) error {
 		if e == nil || e.tmpPath == "" {
 			continue
 		}
-		if err := os.Rename(e.tmpPath, e.target); err != nil {
+		rename := os.Rename
+		if e.direct != nil {
+			rename = e.direct.publish
+		}
+		if err := rename(e.tmpPath, e.target); err != nil {
 			return fmt.Errorf("failed to publish cache file %q: %w", e.target, err)
 		}
 		e.tmpPath = ""

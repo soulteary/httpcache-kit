@@ -51,13 +51,13 @@ func (c *cache) NewDirectStage(ctx context.Context, spoolDir string, kind StageK
 	if err != nil {
 		return nil, errors.Join(ErrDirectStageUnavailable, err)
 	}
-	f, err := os.CreateTemp(dir, "body-*")
+	f, err := guard.create()
 	if err != nil {
 		return nil, errors.Join(ErrDirectStageUnavailable, err, guard.Close())
 	}
 	lease, err := newDirectStageLease(ctx, budget, kind, dir)
 	if err != nil {
-		return nil, errors.Join(err, f.Close(), os.Remove(f.Name()), guard.Close())
+		return nil, errors.Join(err, guard.discard(f.Name(), f), f.Close(), guard.Close())
 	}
 	return &DirectStage{
 		writer: stagingWriter{ctx: ctx, w: f, lease: lease},
@@ -148,7 +148,7 @@ func (s *DirectStage) Seal() (*SealedBody, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := os.Open(s.data.path)
+	reader, err := s.data.guard.open(s.data.path, os.O_RDONLY)
 	if err != nil {
 		return nil, err
 	}
@@ -159,14 +159,14 @@ func (s *DirectStage) Seal() (*SealedBody, error) {
 	}
 	err = s.file.Close()
 	s.file = nil
+	s.data.reader = reader
 	if err != nil {
-		_ = reader.Close()
 		s.failed = err
 		return nil, err
 	}
 	s.closed, s.sealed = true, true
 	data := s.data
-	data.reader, data.identity, data.size = reader, info, s.size
+	data.identity, data.size = info, s.size
 	data.digest = [sha256.Size]byte(s.hash.Sum(nil))
 	return &SealedBody{sealedReader: data.newReader()}, nil
 }
@@ -177,9 +177,8 @@ func (s *DirectStage) Close() error {
 	if s.sealed {
 		return nil
 	}
-	var err error
 	if s.file != nil {
-		err = s.file.Close()
+		s.data.reader = s.file
 		s.file = nil
 	}
 	s.data.mu.Lock()
@@ -188,7 +187,7 @@ func (s *DirectStage) Close() error {
 		s.closed = true
 		s.data.refs--
 	}
-	return errors.Join(err, s.data.cleanupLocked())
+	return s.data.cleanupLocked()
 }
 
 // SealedBody is the primary read-only reference to a complete response file.
@@ -227,7 +226,7 @@ type directBodyFile struct {
 	path    string
 	reader  *os.File
 	lease   StagingLease
-	guard   io.Closer
+	guard   *directStageDirectory
 	refs    int // primary body, delivery readers, and any publishing transaction
 	claimed bool
 }
@@ -271,15 +270,16 @@ func (d *directBodyFile) cleanupLocked() error {
 		return nil
 	}
 	var err error
+	if d.path != "" {
+		if err := d.guard.discard(d.path, d.reader); err != nil {
+			return err
+		}
+	}
 	if d.reader != nil {
 		err = d.reader.Close()
 		d.reader = nil
 	}
 	if d.path != "" {
-		removeErr := os.Remove(d.path)
-		if removeErr != nil && !os.IsNotExist(removeErr) {
-			return errors.Join(err, removeErr)
-		}
 		d.path = ""
 		closeStageLease(d.lease)
 		d.lease = nil
@@ -289,6 +289,10 @@ func (d *directBodyFile) cleanupLocked() error {
 		d.guard = nil
 	}
 	return err
+}
+
+func (d *directBodyFile) publish(source, target string) error {
+	return d.guard.publish(source, target, d.identity)
 }
 
 func (s *SealedBody) claim(target string) (*stagedEntry, error) {
