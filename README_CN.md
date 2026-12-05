@@ -586,6 +586,27 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 选择变体，发送前仍校验所选变体的完整正文。若只有未下发的基础正文发生等长改写，
 完好的变体仍可命中。两项优化均沿用现有磁盘格式。
 
+同时打开 `CacheConfig.DirectStage` 和 `HandlerOptions.DirectStage`，原生磁盘缓存
+便可直接发布冷下载期间写好的正文。两项设置默认关闭。将 `HandlerOptions.TempDir`
+设为缓存根目录，使用 `IntegritySHA256`。如配置暂存预算，缓存与 handler 应使用
+同一实例。单键 GET 200 只需写一份正文，仍按原流程检查容量、写缓存头并发布。
+该功能支持单实例 Linux 和 macOS 磁盘缓存。多键 Vary、自定义 VFS 和协调填充
+仍使用各自原有的暂存流程。
+
+已知长度且不少于 512 KiB 的正文在下发首块后，可用两个 64 KiB 缓冲合并写盘。
+内存通过 `StageHandlerBuffer` 计入暂存预算，磁盘写使用原正文租约。进入最后
+128 KiB 前释放缓冲。内存预留失败时继续使用传入的数据块。两条路径均对实际
+收到的字节计算 SHA-256。
+
+摘要计算移到了接收正文的阶段。上游复制缓冲的大小和每次磁盘准入检查的开销
+都会影响客户端下载吞吐，即使传输加后台发布的总时间已经缩短。
+
+已经需要暂存响应的 transport 可从上游请求上下文调用 `NewResponseStage`。
+写完并封存后，按协议校验摘要或长度，用独立的 `OpenReader` 下发正文。
+`OfferResponseStage` 成功后由 handler 持有封存文件。应用在响应策略处理结束后
+通过 `SelectResponseStage` 选择最终响应，handler 会核对实际转发的正文。
+`DirectoryStagingBudget` 可按实际暂存目录检查空间，并保留原写入阶段的调度优先级。
+
 把同一个 `StagingBudget` 注入 `CacheConfig` 和 `HandlerOptions`，可以同时统计
 Handler 响应副本与原生磁盘缓存正文、头部的临时副本。`NewLease(ctx, kind)` 为每个
 副本创建租约；`Reserve(bytes)` 必须非阻塞、线程安全且全部成功或全部拒绝，

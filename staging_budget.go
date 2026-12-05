@@ -15,8 +15,10 @@ type StageKind string
 
 const (
 	StageHandlerBody StageKind = "handler-body"
-	StageCacheBody   StageKind = "cache-body"
-	StageCacheHeader StageKind = "cache-header"
+	// StageHandlerBuffer is bounded transfer memory used to group native writes.
+	StageHandlerBuffer StageKind = "handler-buffer"
+	StageCacheBody     StageKind = "cache-body"
+	StageCacheHeader   StageKind = "cache-header"
 )
 
 // ErrStagingBudgetExceeded identifies refused temporary storage admission.
@@ -27,6 +29,14 @@ var ErrStagingBudgetExceeded = errors.New("staging budget exceeded")
 // copies, and implemented by an application that also accounts for its spools.
 type StagingBudget interface {
 	NewLease(context.Context, StageKind) (StagingLease, error)
+}
+
+// DirectoryStagingBudget selects the disk budget for a direct stage using its
+// actual directory. The kind retains the caller's scheduling and accounting
+// role when the handler or a transport writes into the cache's staging area.
+type DirectoryStagingBudget interface {
+	StagingBudget
+	NewLeaseInDirectory(context.Context, StageKind, string) (StagingLease, error)
 }
 
 // StagingLease accounts for one temporary copy. Reserve must be nonblocking,
@@ -40,13 +50,23 @@ type StagingLease interface {
 }
 
 func newStageLease(ctx context.Context, budget StagingBudget, kind StageKind) (StagingLease, error) {
+	return newDirectStageLease(ctx, budget, kind, "")
+}
+
+func newDirectStageLease(ctx context.Context, budget StagingBudget, kind StageKind, dir string) (StagingLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if budget == nil {
 		return nil, nil
 	}
-	lease, err := budget.NewLease(ctx, kind)
+	var lease StagingLease
+	var err error
+	if b, ok := budget.(DirectoryStagingBudget); ok && dir != "" {
+		lease, err = b.NewLeaseInDirectory(ctx, kind, dir)
+	} else {
+		lease, err = budget.NewLease(ctx, kind)
+	}
 	if err != nil {
 		closeStageLease(lease)
 		return nil, errors.Join(ErrStagingBudgetExceeded, err)

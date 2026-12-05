@@ -374,6 +374,7 @@ type stagedEntry struct {
 	target    string
 	published bool
 	lease     StagingLease
+	direct    *directBodyFile // transaction reference to a sealed response
 }
 
 // stageWrite writes path's new contents, publishing them immediately only on
@@ -490,11 +491,19 @@ func (c *cache) commitStagedLocked(entries ...*stagedEntry) error {
 		if e == nil || e.tmpPath == "" {
 			continue
 		}
-		if err := os.Rename(e.tmpPath, e.target); err != nil {
+		rename := os.Rename
+		if e.direct != nil {
+			rename = e.direct.publish
+		}
+		if err := rename(e.tmpPath, e.target); err != nil {
 			return fmt.Errorf("failed to publish cache file %q: %w", e.target, err)
 		}
 		e.tmpPath = ""
 		e.published = true
+		if e.direct != nil {
+			e.direct.finish(true)
+			e.direct = nil
+		}
 		closeStageLease(e.lease)
 		e.lease = nil
 	}
@@ -505,6 +514,12 @@ func (c *cache) commitStagedLocked(entries ...*stagedEntry) error {
 func (c *cache) abandonStaged(entries ...*stagedEntry) {
 	for _, e := range entries {
 		if e == nil || e.tmpPath == "" {
+			continue
+		}
+		if e.direct != nil {
+			e.direct.finish(false)
+			e.direct = nil
+			e.tmpPath = ""
 			continue
 		}
 		if err := os.Remove(e.tmpPath); err != nil && !os.IsNotExist(err) {
@@ -536,6 +551,7 @@ func (c *cache) sweepStaging() {
 		return
 	}
 	dir := stagingPrefix + formatPrefix
+	sweepDirectStageDir(filepath.Join(c.diskRoot, filepath.FromSlash(dir)))
 	files, err := c.fs.ReadDir(dir)
 	if err != nil {
 		return
@@ -847,9 +863,15 @@ func (c *cache) StoreContext(ctx context.Context, res *Resource, keys ...string)
 // Publication and rollback remain owned by StoreContext.
 func (c *cache) prepareStoreEntries(ctx context.Context, res *Resource, entries []*preparedCacheEntry) ([]*stagedEntry, error) {
 	expectedSize, hasExpectedSize := expectedBodySize(res.Header())
+	var sealed *SealedBody
+	if len(entries) == 1 && c.config.DirectStage && res.Status() == http.StatusOK {
+		if candidate, ok := res.ReadSeekCloser.(*SealedBody); ok && candidate != nil && candidate.sealedReader != nil && candidate.data.owner == c {
+			sealed = candidate
+		}
+	}
 	var files []*stagedEntry
 	for _, entry := range entries {
-		if err := c.prepareResourceForKey(ctx, res, entry, expectedSize, hasExpectedSize); err != nil {
+		if err := c.prepareResourceForKey(ctx, res, entry, expectedSize, hasExpectedSize, sealed); err != nil {
 			return nil, err
 		}
 		files = append(files, entry.body, entry.header)
@@ -950,7 +972,7 @@ func expectedBodySize(h http.Header) (int64, bool) {
 
 // prepareResourceForKey stages and admits one entry without publishing it.
 // The caller holds generationMu and every transaction target's writer lock.
-func (c *cache) prepareResourceForKey(ctx context.Context, res *Resource, entry *preparedCacheEntry, expectedSize int64, hasExpectedSize bool) error {
+func (c *cache) prepareResourceForKey(ctx context.Context, res *Resource, entry *preparedCacheEntry, expectedSize int64, hasExpectedSize bool, sealed *SealedBody) error {
 	key, hashedKey := entry.key, entry.hashedKey
 	if _, err := res.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("failed to rewind resource for key %q: %w", key, err)
@@ -982,20 +1004,12 @@ func (c *cache) prepareResourceForKey(ctx context.Context, res *Resource, entry 
 		}
 	}
 
-	var body io.Reader = res
-	if hasExpectedSize {
-		body = io.LimitReader(res, expectedSize)
-	}
 	// Body and header are written first and published together further
 	// down. Until that commit the entry already on disk is untouched, so
 	// every failure here just drops the staged files. On a backend that
 	// writes in place there is nothing to stage, and the existing discard
 	// path still applies -- anyPublished says which case this is.
-	digest := sha256.New()
-	if c.config.Integrity != IntegrityDisabled {
-		body = io.TeeReader(body, digest)
-	}
-	bodyStaged, written, err := c.stageBodyContext(ctx, body, key)
+	bodyStaged, written, digest, err := c.stageStoreBody(ctx, res, key, expectedSize, hasExpectedSize, sealed)
 	entry.body = bodyStaged
 	entry.size = written + int64(len(headerData))
 	if err != nil {
@@ -1004,7 +1018,7 @@ func (c *cache) prepareResourceForKey(ctx context.Context, res *Resource, entry 
 	if hasExpectedSize && written != expectedSize {
 		return fmt.Errorf("resource body for key %q was %d bytes, expected %d", key, written, expectedSize)
 	}
-	headerData, err = c.serializeCacheHeader(res.Status(), res.Header(), storedAt, key, written, fmt.Sprintf("%x", digest.Sum(nil)))
+	headerData, err = c.serializeCacheHeader(res.Status(), res.Header(), storedAt, key, written, digest)
 	if err != nil {
 		return err
 	}
@@ -1023,6 +1037,24 @@ func (c *cache) prepareResourceForKey(ctx context.Context, res *Resource, entry 
 	}
 
 	return nil
+}
+
+func (c *cache) stageStoreBody(ctx context.Context, res *Resource, key string, size int64, hasSize bool, sealed *SealedBody) (*stagedEntry, int64, string, error) {
+	if sealed != nil {
+		target := filepath.Join(c.diskRoot, bodyPrefix, formatPrefix, hashKey(key))
+		staged, err := sealed.claim(target)
+		return staged, sealed.Size(), fmt.Sprintf("%x", sealed.SHA256()), err
+	}
+	var body io.Reader = res
+	if hasSize {
+		body = io.LimitReader(res, size)
+	}
+	digest := sha256.New()
+	if c.config.Integrity != IntegrityDisabled {
+		body = io.TeeReader(body, digest)
+	}
+	staged, written, err := c.stageBodyContext(ctx, body, key)
+	return staged, written, fmt.Sprintf("%x", digest.Sum(nil)), err
 }
 
 func (c *cache) stageBody(r io.Reader, key string) (*stagedEntry, int64, error) {

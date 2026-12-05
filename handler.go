@@ -55,6 +55,9 @@ var cacheableByDefault = map[int]bool{
 // Logger injected here is used by the handler for all debug/error logging;
 // if nil, the package-level logger (see SetLogger) is used.
 type HandlerOptions struct {
+	// DirectStage allows a compatible native cache to publish a single staged body.
+	// The underlying CacheConfig must also enable DirectStage.
+	DirectStage bool
 	// VaryMetadataLookup permits a capable cache to select a variant from a
 	// verified discovery record without reading its unused response body.
 	VaryMetadataLookup bool
@@ -104,6 +107,7 @@ type Handler struct {
 	requestKey         func(*http.Request) (Key, error)
 	missCoordinator    MissCoordinator
 	varyMetadataLookup bool
+	directStages       DirectStageProvider
 
 	lifecycleMu sync.Mutex
 	writes      sync.WaitGroup
@@ -172,6 +176,9 @@ func NewHandlerWithOptions(cache Cache, upstream http.Handler, opts *HandlerOpti
 		h.localStaleTTL = opts.StaleMarkerTTL
 	}
 	if opts != nil {
+		if opts.DirectStage && opts.MissCoordinator == nil {
+			h.directStages, _ = cache.(DirectStageProvider)
+		}
 		h.varyMetadataLookup = opts.VaryMetadataLookup
 		h.stagingBudget, h.tempDir = opts.StagingBudget, opts.TempDir
 		h.requestKey, h.missCoordinator = opts.RequestKey, opts.MissCoordinator
@@ -663,8 +670,15 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 	t := startedAt
 	h.debugf("passing request upstream")
 
+	upstreamRequest := r.Request
+	var slot *responseStageSlot
+	if h.directStages != nil && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+		slot = &responseStageSlot{provider: h.directStages, budget: h.stagingBudget}
+		upstreamRequest = r.WithContext(context.WithValue(r.Context(), responseStageKey{}, slot))
+		rw.captureReady = make(chan struct{})
+	}
 	go func() {
-		upstream.ServeHTTP(rw, r.Request)
+		upstream.ServeHTTP(rw, upstreamRequest)
 		_ = rw.Close()
 	}()
 	rw.WaitHeaders()
@@ -677,7 +691,13 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 	// to order an in-flight response against a concurrent invalidation without
 	// relying on second-granular HTTP dates.
 	res.RequestTime = t
+	// Only the response selected before the final headers can hand a file to
+	// this miss. Its delivery reader remains owned by the upstream handler.
+	verified := slot.take()
 	if !h.canStageResponse(res, r) {
+		if verified != nil {
+			_ = verified.Close()
+		}
 		h.debugf("resource is uncacheable")
 		rw.commitStagingHeaders(r.Request, "SKIP", false)
 		// Drain body so upstream goroutine can finish and client receives the response
@@ -691,16 +711,9 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 		return
 	}
 
-	stage, err := newHandlerStage(r.Context(), h.tempDir, h.stagingBudget)
-	rw.commitStagingHeaders(r.Request, "MISS", err == nil)
-	if err == nil {
-		_, err = io.Copy(&stagingWriter{ctx: r.Context(), w: stage.File, lease: stage.lease}, rdr)
-	}
+	stage, err := h.captureResponse(rw, r, res, rdr, slot, verified)
 	if err != nil {
 		h.debugf("temporary response storage unavailable: %v, skipping cache", err)
-		if stage != nil {
-			_ = stage.Close()
-		}
 		// Reserve never waits: drain the pipe to finish delivering the complete
 		// origin response even when overlapping copies exhaust the budget.
 		_, _ = io.Copy(io.Discard, rdr)
@@ -711,13 +724,6 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 		return
 	}
 	_ = rdr.Close()
-	if _, err := stage.Seek(0, io.SeekStart); err != nil {
-		_ = stage.Close()
-		rw.Header().Set(CacheHeader, "SKIP")
-		rw.finishStaging("SKIP")
-		callComplete(complete)
-		return
-	}
 	rw.finishStaging("ADMITTED")
 	upstreamDuration := Clock().Sub(t)
 	res.ReadSeekCloser = stage
@@ -1496,6 +1502,9 @@ type responseStreamer struct {
 	// responseHeader retains the origin metadata used for cache storage.
 	clientHeader   http.Header
 	stagingTrailer bool
+	captureReady   chan struct{}
+	directCapture  *directResponseCapture
+	deliveryErr    error // written by upstream; read only after pipe EOF
 	// C is closed by WriteHeader to signal the headers' writing. headerOnce ensures it is closed at most once.
 	C          chan struct{}
 	commitC    chan struct{}
@@ -1617,6 +1626,9 @@ func (rw *responseStreamer) CommitHeaders() {
 // commitStagingHeaders preserves the origin snapshot while making early
 // refusals visible and arranging a writable outcome for later refusals.
 func (rw *responseStreamer) commitStagingHeaders(req *http.Request, status string, admitted bool) {
+	if rw.captureReady != nil {
+		defer close(rw.captureReady)
+	}
 	if !rw.deferHeaders {
 		return
 	}
@@ -1667,7 +1679,28 @@ func (rw *responseStreamer) finishStaging(status string) {
 // explicitly, so nothing caught it.
 func (rw *responseStreamer) Write(b []byte) (int, error) {
 	rw.WriteHeader(http.StatusOK)
-	return io.MultiWriter(rw.pipeWriter, rw.ResponseWriter).Write(b)
+	if rw.captureReady != nil {
+		<-rw.captureReady
+	}
+	if rw.directCapture != nil {
+		// The admitted file consumes the upstream buffer during this Write.
+		// A cache refusal must still allow the origin response to finish.
+		n, err := rw.ResponseWriter.Write(b)
+		if n != len(b) && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			rw.deliveryErr = err
+		} else {
+			rw.directCapture.append(b)
+		}
+		return n, err
+	}
+	n, err := io.MultiWriter(rw.pipeWriter, rw.ResponseWriter).Write(b)
+	if rw.captureReady != nil && err != nil {
+		rw.deliveryErr = err
+	}
+	return n, err
 }
 
 // Close finishes the upstream response.

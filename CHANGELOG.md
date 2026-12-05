@@ -10,6 +10,15 @@ also changes the module path. The current one is
 
 ## [Unreleased]
 
+## [4.3.0] — 2026-12-06
+
+### Added
+
+- Native disk caches can opt into publishing the response staging file for
+  single-key GETs. Transports that verify a complete response before delivery
+  can pass the sealed file to the handler. Both paths use the existing disk
+  format and SHA-256 checks.
+
 ## [4.2.0] — 2026-12-06
 
 ### Added

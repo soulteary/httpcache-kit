@@ -30,6 +30,9 @@ type CacheConfig struct {
 	// StagingBudget accounts for native disk staging until commit or deletion.
 	// A custom VFS must account for its own memory/disk write buffers.
 	StagingBudget StagingBudget
+	// DirectStage allows a single-key SHA-256 disk cache to publish a sealed
+	// response file by rename. It requires exclusive use of the cache root.
+	DirectStage bool
 	// DisableStagingSweep is required when multiple live caches share a disk
 	// root. Startup must not delete another instance's active staging files.
 	// In that mode crash orphans require offline cleanup with all instances stopped.
