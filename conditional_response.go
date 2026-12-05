@@ -54,10 +54,7 @@ func (h *Handler) validateUpstreamResponse(w http.ResponseWriter, req *cacheRequ
 	stop := context.AfterFunc(req.Context(), func() { _ = exchange.reader.CloseWithError(req.Context().Err()) })
 	defer stop()
 	defer func() { _ = exchange.reader.Close() }()
-	go exchange.serve(h.validator.Handler, out)
-	select {
-	case <-exchange.ready:
-	case <-req.Context().Done():
+	if !exchange.start(w, h.validator.Handler, out) {
 		return false, false
 	}
 	if exchange.status == http.StatusNotModified {
@@ -129,10 +126,7 @@ func (h *Handler) streamVaryRebuild(w http.ResponseWriter, rebuilt *cacheRequest
 	stop := context.AfterFunc(rebuilt.Context(), func() { _ = exchange.reader.CloseWithError(rebuilt.Context().Err()) })
 	defer stop()
 	defer func() { _ = exchange.reader.Close() }()
-	go exchange.serve(h.upstream, rebuilt.Request)
-	select {
-	case <-exchange.ready:
-	case <-rebuilt.Context().Done():
+	if !exchange.start(w, h.upstream, rebuilt.Request) {
 		return
 	}
 	if varyChangedClientValidators(combinedHeaderValues(exchange.snapshot, "Vary"), original, rebuilt.Request) {
@@ -209,6 +203,7 @@ func copyValidationTrailers(dst, final, initial http.Header) {
 }
 
 type validationExchange struct {
+	inform           func(int)
 	header, snapshot http.Header
 	status           int
 	ready            chan struct{}
@@ -222,9 +217,40 @@ func newValidationExchange() *validationExchange {
 	return &validationExchange{header: make(http.Header), ready: make(chan struct{}), reader: reader, writer: writer}
 }
 
+// Keep client writes on the request goroutine. A canceled validation handler
+// can continue running after the cache has returned its ResponseWriter.
+func (e *validationExchange) start(w http.ResponseWriter, handler http.Handler, req *http.Request) bool {
+	type provisional struct {
+		status int
+		header http.Header
+	}
+	hints := make(chan provisional)
+	ctx := req.Context()
+	e.inform = func(status int) {
+		select {
+		case hints <- provisional{status, e.header.Clone()}:
+		case <-ctx.Done():
+		}
+	}
+	go e.serve(handler, req)
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case hint := <-hints:
+			writeInformational(w, hint.status, hint.header)
+		case <-e.ready:
+			return true
+		}
+	}
+}
+
 func (e *validationExchange) Header() http.Header { return e.header }
 func (e *validationExchange) WriteHeader(status int) {
-	if status < 200 {
+	if isInformational(status) {
+		if e.status == 0 && e.inform != nil {
+			e.inform(status)
+		}
 		return
 	}
 	e.once.Do(func() { e.status = status; e.snapshot = e.header.Clone(); close(e.ready) })

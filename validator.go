@@ -198,7 +198,7 @@ type validationResponse struct {
 
 func (w *validationResponse) Header() http.Header { return w.header }
 func (w *validationResponse) WriteHeader(status int) {
-	if status < 200 || w.status != 0 {
+	if isInformational(status) || w.status != 0 {
 		return
 	}
 	w.status = status
