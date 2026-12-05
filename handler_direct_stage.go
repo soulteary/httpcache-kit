@@ -45,7 +45,12 @@ func NewResponseStage(ctx context.Context, spoolDir string, kind StageKind) (*Di
 	if err != nil {
 		return nil, err
 	}
-	stage.bindResponseSlot(slot)
+	// Verification consumes the upstream body. Reserve its delivery reader
+	// while an ordinary spool can still serve as a fallback.
+	if err := stage.openReader(); err != nil {
+		return nil, errors.Join(ErrDirectStageUnavailable, err, stage.Close())
+	}
+	stage.data.slot = slot
 	return stage, nil
 }
 

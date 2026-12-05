@@ -261,6 +261,10 @@ are released before the final 128 KiB. If the memory reservation is refused,
 the transfer continues using the incoming buffer. The digest is computed
 over the received bytes in either case.
 
+Digest calculation moves into the capture path. Upstream copy buffer size
+and the cost of each disk budget check can affect client throughput even
+when the combined transfer and publication time decreases.
+
 A transport that already spools responses can call `NewResponseStage` using
 the upstream request context. After writing, seal the file, verify its digest
 or length as the protocol requires, and use `OpenReader` for delivery.

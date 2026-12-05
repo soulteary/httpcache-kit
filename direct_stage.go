@@ -131,7 +131,15 @@ func (s *DirectStage) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *DirectStage) bindResponseSlot(slot *responseStageSlot) { s.data.slot = slot }
+// Called before handing the stage to a transport, or under its lock at seal.
+func (s *DirectStage) openReader() error {
+	if s.data.reader != nil {
+		return nil
+	}
+	f, err := s.data.guard.open(s.data.path, os.O_RDONLY)
+	s.data.reader = f
+	return err
+}
 
 // Seal closes the writer and returns a read-only snapshot of the same file.
 // On error the caller still owns the stage and must Close it.
@@ -151,18 +159,15 @@ func (s *DirectStage) Seal() (*SealedBody, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := s.data.guard.open(s.data.path, os.O_RDONLY)
-	if err != nil {
+	if err := s.openReader(); err != nil {
 		return nil, err
 	}
-	info, err := reader.Stat()
+	info, err := s.data.reader.Stat()
 	if err != nil || !os.SameFile(original, info) || !info.Mode().IsRegular() || info.Size() != s.size {
-		_ = reader.Close()
 		return nil, errors.Join(errors.New("response staging file changed before seal"), err)
 	}
 	err = s.file.Close()
 	s.file = nil
-	s.data.reader = reader
 	if err != nil {
 		s.failed = err
 		return nil, err
@@ -180,7 +185,12 @@ func (s *DirectStage) Close() error {
 	if s.sealed {
 		return nil
 	}
+	var err error
 	if s.file != nil {
+		// Cleanup must keep an original inode reference until unlink succeeds.
+		if s.data.reader != nil {
+			err = s.data.reader.Close()
+		}
 		s.data.reader = s.file
 		s.file = nil
 	}
@@ -190,7 +200,7 @@ func (s *DirectStage) Close() error {
 		s.closed = true
 		s.data.refs--
 	}
-	return s.data.cleanupLocked()
+	return errors.Join(err, s.data.cleanupLocked())
 }
 
 // SealedBody is the primary read-only reference to a complete response file.
