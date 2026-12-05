@@ -55,7 +55,10 @@ var cacheableByDefault = map[int]bool{
 // Logger injected here is used by the handler for all debug/error logging;
 // if nil, the package-level logger (see SetLogger) is used.
 type HandlerOptions struct {
-	Logger *logger.Logger
+	// VaryMetadataLookup permits a capable cache to select a variant from a
+	// verified discovery record without reading its unused response body.
+	VaryMetadataLookup bool
+	Logger             *logger.Logger
 	// StagingBudget accounts for the response copy retained through Store.
 	StagingBudget StagingBudget
 	// TempDir selects the handler staging directory; empty uses os.TempDir.
@@ -90,16 +93,17 @@ type Handler struct {
 	// Authorization header are storable. Deploying a shared cache without
 	// setting this serves one user's response to another. Prefer
 	// NewSharedHandler, which cannot be forgotten.
-	Shared          bool
-	upstream        http.Handler
-	validator       *Validator
-	cache           Cache
-	metrics         Metrics
-	log             *logger.Logger
-	stagingBudget   StagingBudget
-	tempDir         string
-	requestKey      func(*http.Request) (Key, error)
-	missCoordinator MissCoordinator
+	Shared             bool
+	upstream           http.Handler
+	validator          *Validator
+	cache              Cache
+	metrics            Metrics
+	log                *logger.Logger
+	stagingBudget      StagingBudget
+	tempDir            string
+	requestKey         func(*http.Request) (Key, error)
+	missCoordinator    MissCoordinator
+	varyMetadataLookup bool
 
 	lifecycleMu sync.Mutex
 	writes      sync.WaitGroup
@@ -168,6 +172,7 @@ func NewHandlerWithOptions(cache Cache, upstream http.Handler, opts *HandlerOpti
 		h.localStaleTTL = opts.StaleMarkerTTL
 	}
 	if opts != nil {
+		h.varyMetadataLookup = opts.VaryMetadataLookup
 		h.stagingBudget, h.tempDir = opts.StagingBudget, opts.TempDir
 		h.requestKey, h.missCoordinator = opts.RequestKey, opts.MissCoordinator
 	}
@@ -308,7 +313,19 @@ func (h *Handler) resolveMiss(rw http.ResponseWriter, cReq *cacheRequest) (*Reso
 
 func (h *Handler) serveCachedResponse(rw http.ResponseWriter, cReq *cacheRequest, res *Resource) {
 	h.debugf("%s %s found in %s cache", cReq.Method, cReq.URL.String(), h.cacheType())
-	if h.needsValidation(res, cReq) && !h.validateCachedResponse(rw, cReq, res) {
+	// Validation can close the old body before a refetch. Release it exactly
+	// once even if the downstream writer aborts while delivering that refetch.
+	closed := false
+	closeBody := func() {
+		if !closed {
+			closed = true
+			if err := res.Close(); err != nil {
+				h.errorf("Error closing resource: %s", err.Error())
+			}
+		}
+	}
+	defer closeBody()
+	if h.needsValidation(res, cReq) && !h.validateCachedResponse(rw, cReq, res, closeBody) {
 		return
 	}
 
@@ -318,19 +335,15 @@ func (h *Handler) serveCachedResponse(rw http.ResponseWriter, cReq *cacheRequest
 		h.metricsRef().RecordCacheHit(cReq.Method)
 	}
 	h.serveResource(res, rw, cReq)
-
-	if err := res.Close(); err != nil {
-		h.errorf("Error closing resource: %s", err.Error())
-	}
 }
 
 // validateCachedResponse returns true only when res is safe to serve. Otherwise
 // it closes the retrieved resource and writes an error or a full refetch.
-func (h *Handler) validateCachedResponse(rw http.ResponseWriter, cReq *cacheRequest, res *Resource) bool {
+func (h *Handler) validateCachedResponse(rw http.ResponseWriter, cReq *cacheRequest, res *Resource, closeBody func()) bool {
 	if cReq.CacheControl.Has("only-if-cached") {
 		// The disk backend holds a file descriptor per retrieved resource;
 		// even entries that cannot be served must be closed on every refresh.
-		_ = res.Close()
+		closeBody()
 		http.Error(rw, "key was in cache, but required validation", http.StatusGatewayTimeout)
 		return false
 	}
@@ -339,12 +352,13 @@ func (h *Handler) validateCachedResponse(rw http.ResponseWriter, cReq *cacheRequ
 	previousVary := combinedHeaderValues(res.Header(), "Vary")
 	valid, served := h.validateUpstreamResponse(rw, cReq, res)
 	if served {
-		_ = res.Close()
+		closeBody()
 		return false
 	}
 	if !valid {
 		h.debugf("response is changed")
-		h.refetchCachedResponse(rw, cReq, res)
+		closeBody()
+		h.refetchOriginalResponse(rw, cReq)
 		return false
 	}
 	h.debugf("response is valid")
@@ -356,10 +370,11 @@ func (h *Handler) validateCachedResponse(rw http.ResponseWriter, cReq *cacheRequ
 		// A changed Vary field set also needs a full Store to rebuild both the
 		// base discovery entry and the variant key. Keep old keys stale even
 		// if that refetch fails, rather than refreshing the old selection rule.
+		closeBody()
 		if varyChanged {
 			h.refetchChangedVaryResponse(rw, cReq, res)
 		} else {
-			h.refetchCachedResponse(rw, cReq, res)
+			h.refetchOriginalResponse(rw, cReq)
 		}
 		return false
 	}
@@ -369,7 +384,8 @@ func (h *Handler) validateCachedResponse(rw http.ResponseWriter, cReq *cacheRequ
 		res.RemovePrivateHeaders()
 	}
 	if !h.freshenValidatedResponse(res, keys) {
-		h.refetchCachedResponse(rw, cReq, res)
+		closeBody()
+		h.refetchOriginalResponse(rw, cReq)
 		return false
 	}
 	return true
@@ -397,11 +413,6 @@ func (cReq *cacheRequest) validationKeys() []string {
 	return keys
 }
 
-func (h *Handler) refetchCachedResponse(rw http.ResponseWriter, cReq *cacheRequest, res *Resource) {
-	_ = res.Close()
-	h.refetchOriginalResponse(rw, cReq)
-}
-
 func (h *Handler) fenceValidationKeys(cReq *cacheRequest) {
 	keys := cReq.validationKeys()
 	h.recordStale(keys...)
@@ -416,9 +427,7 @@ func (h *Handler) refetchOriginalResponse(rw http.ResponseWriter, cReq *cacheReq
 }
 
 func (h *Handler) refetchChangedVaryResponse(rw http.ResponseWriter, cReq *cacheRequest, res *Resource) {
-	vary := combinedHeaderValues(res.Header(), "Vary")
-	_ = res.Close()
-	h.refetchVaryResponse(rw, cReq, vary)
+	h.refetchVaryResponse(rw, cReq, combinedHeaderValues(res.Header(), "Vary"))
 }
 
 // refetchVaryResponse leaves closing the selected Resource to its caller.
@@ -1136,7 +1145,7 @@ type staleSnapshotChecker interface {
 // lookupResource finds the best matching Resource for the
 // request, or nil and ErrNotFoundInCache if none is found
 func (h *Handler) lookup(req *cacheRequest) (*Resource, error) {
-	return h.lookupUsing(req, h.cache.Retrieve)
+	return h.lookupRequest(req, false)
 }
 
 // cacheRechecker lets wrappers opt into quiet internal lookups while leaving
@@ -1151,71 +1160,14 @@ type coordinationRetriever interface {
 }
 
 func (h *Handler) recheckMiss(req *cacheRequest) (*Resource, error) {
-	retrieve := h.cache.Retrieve
-	if cache, ok := h.cache.(cacheRechecker); ok {
-		retrieve = cache.RetrieveForRecheck
-	} else if cache, ok := h.cache.(coordinationRetriever); ok {
-		retrieve = cache.retrieveUncounted
-	}
-	return h.lookupUsing(req, retrieve)
+	return h.lookupRequest(req, true)
 }
 
-func (h *Handler) lookupUsing(req *cacheRequest, retrieve func(string) (*Resource, error)) (*Resource, error) {
-	retrieve = h.generationRetriever(retrieve)
-	// A miss retry can select a different base or Vary policy.
-	req.discoveryKey, req.servedKey = "", ""
-	res, lookupKey, err := h.lookupBaseUsing(req, retrieve)
-	if err != nil {
-		return res, err
-	}
-	baseKey := lookupKey.String()
-	req.discoveryKey = baseKey
-
-	// A third-party Cache can complete a pre-mutation background Store after
-	// its own Invalidate call. The handler's generation record is what prevents
-	// that ordinary (non-Vary) base entry from being republished as a fresh HIT.
-	// Built-in caches reach the same conclusion through StoredAt/StaleAt, so the
-	// check is harmless for them as well.
-	h.markInvalidatedResource(res, baseKey, baseKey, false)
-
-	if vary := combinedHeaderValues(res.Header(), "Vary"); vary != "" {
-		return h.lookupVaryResource(req, res, lookupKey, vary, retrieve)
-	}
-	return res, nil
-}
-
-// lookupBaseResource also applies the narrower GET-to-HEAD fallback policy.
+// lookupBaseResource applies the same GET-to-HEAD fallback policy as lookup,
+// without selecting a variant.
 func (h *Handler) lookupBaseResource(req *cacheRequest) (*Resource, Key, error) {
-	return h.lookupBaseUsing(req, h.generationRetriever(h.cache.Retrieve))
-}
-
-func (h *Handler) lookupBaseUsing(req *cacheRequest, retrieve func(string) (*Resource, error)) (*Resource, Key, error) {
-	req.discoveryKey, req.servedKey = "", ""
-	lookupKey := req.Key
-	baseKey := lookupKey.String()
-	res, err := retrieve(baseKey)
-
-	// HEAD requests can possibly be served from GET
-	if err == ErrNotFoundInCache && req.Method == "HEAD" {
-		lookupKey = req.Key.ForMethod("GET")
-		baseKey = lookupKey.String()
-		res, err = retrieve(baseKey)
-		if err != nil {
-			return nil, lookupKey, err
-		}
-
-		if res.hasExplicitExpiration(h.Shared) && req.isCacheable() {
-			h.debugf("using cached GET request for serving HEAD")
-			req.servedKey = baseKey
-		} else {
-			_ = res.Close()
-			return nil, lookupKey, ErrNotFoundInCache
-		}
-	}
-	if err == nil {
-		req.discoveryKey = baseKey
-	}
-	return res, lookupKey, err
+	base, key, err := h.lookupBase(req, nil, h.generationRetriever(h.cache.Retrieve), false)
+	return base.resource, key, err
 }
 
 func (h *Handler) lookupVaryResource(req *cacheRequest, base *Resource, lookupKey Key, vary string, retrieve func(string) (*Resource, error)) (*Resource, error) {
