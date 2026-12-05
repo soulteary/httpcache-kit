@@ -353,12 +353,12 @@ func TestSnapshotConcurrentReadAndClose(t *testing.T) {
 }
 
 func TestSnapshotSkipsLegacyDiskBody(t *testing.T) {
-	cache, err := NewDiskCacheWithConfig(t.TempDir(), &CacheConfig{VerifiedSnapshotMaxBytes: 64, VerifiedSnapshotBudgetBytes: 64})
+	backend, err := NewDiskCacheWithConfig(t.TempDir(), &CacheConfig{VerifiedSnapshotMaxBytes: 64, VerifiedSnapshotBudgetBytes: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = cache.Close() }()
-	c := cache.(*cache)
+	defer func() { _ = backend.Close() }()
+	c := backend.(*cache)
 	if err := c.Store(integrityFeatureResource("legacy"), "key"); err != nil {
 		t.Fatal(err)
 	}
