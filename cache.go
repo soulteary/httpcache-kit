@@ -1145,18 +1145,16 @@ func (c *cache) retrievePublished(key string, record, snapshot, discovery bool) 
 		}
 		return nil, fmt.Errorf("failed to retrieve header for key %q: %w", key, err)
 	}
-	if meta != nil {
-		snapshot = snapshot && h.StatusCode == http.StatusOK && (!discovery || combinedHeaderValues(h.Header, "Vary") == "")
-		f, err = c.verifiedBody(f, meta, snapshot)
-		if err != nil {
-			if proof.file != nil {
-				_ = proof.file.Close()
-			}
-			return nil, err
-		}
-	}
 	if proof.file != nil {
 		f = &headerRetainingBody{ReadSeekCloser: f, header: proof.file}
+	}
+	if meta != nil {
+		snapshot = snapshot && h.StatusCode == http.StatusOK && c.snapshots.maxBytes > 0 && meta.Size <= c.snapshots.maxBytes &&
+			(!discovery || combinedHeaderValues(h.Header, "Vary") == "")
+		if err := c.verifyRetrievedBody(f, meta, snapshot); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	res := NewResource(h.StatusCode, f, h.Header)
 	if persistedAt.IsZero() {

@@ -74,8 +74,8 @@ func (c *cache) ProbeVary(key string) (*VaryMetadata, error) {
 	res := Resource{header: h.Header}
 	staleAt, marked := c.StaleAt(key)
 	return &VaryMetadata{
-		Vary: vary, HasSetCookie: len(h.Header.Values("Set-Cookie")) > 0,
-		ContentLength: h.Header.Get("Content-Length"), BodySize: meta.Size,
+		Vary: vary, HasSetCookie: len(h.Values("Set-Cookie")) > 0,
+		ContentLength: h.Get("Content-Length"), BodySize: meta.Size,
 		Stale:         marked && !at.After(staleAt),
 		privateExpiry: res.hasExplicitExpiration(false), sharedExpiry: res.hasExplicitExpiration(true),
 		fingerprint: meta.fingerprint,

@@ -130,28 +130,26 @@ func (b *snapshotBody) Close() error {
 	return nil
 }
 
-func (c *cache) verifiedBody(body ReadSeekCloser, meta *integrityRecord, snapshot bool) (ReadSeekCloser, error) {
-	if snapshot && c.diskRoot != "" {
-		if buf := c.snapshots.acquire(meta.Size); buf != nil {
-			err := readSnapshot(body, buf, meta)
-			closeErr := body.Close()
-			if err != nil || closeErr != nil {
-				c.snapshots.release(buf)
-				if err != nil {
-					return nil, err
-				}
-				return nil, closeErr
-			}
-			b := &snapshotBody{pool: &c.snapshots, buf: buf}
-			b.reader.Reset(buf)
-			return b, nil
-		}
+func (c *cache) verifyRetrievedBody(body ReadSeekCloser, meta *integrityRecord, snapshot bool) error {
+	// Only native disk resources retain their header descriptor. The ordinary
+	// verification path keeps its original seekable reader and I/O behavior.
+	retained, native := body.(*headerRetainingBody)
+	if !snapshot || !native {
+		return verifyStoredBody(body, meta, meta.fingerprint)
 	}
-	if err := verifyStoredBody(body, meta, meta.fingerprint); err != nil {
-		_ = body.Close()
-		return nil, err
+	buf := c.snapshots.acquire(meta.Size)
+	if buf == nil {
+		return verifyStoredBody(body, meta, meta.fingerprint)
 	}
-	return body, nil
+	if err := readSnapshot(retained, buf, meta); err != nil {
+		c.snapshots.release(buf)
+		return err
+	}
+	b := &snapshotBody{pool: &c.snapshots, buf: buf}
+	b.reader.Reset(buf)
+	source := retained.ReadSeekCloser
+	retained.ReadSeekCloser = b
+	return source.Close()
 }
 
 // A short or appended file is corrupt even when all bytes fitting in buf

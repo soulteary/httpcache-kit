@@ -301,3 +301,74 @@ func TestSnapshotInterruptedDeliveryReleasesBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotConcurrentReadAndClose(t *testing.T) {
+	c := snapshotDisk(t, 8, 8)
+	if err := c.Store(integrityFeatureResource("original"), "key"); err != nil {
+		t.Fatal(err)
+	}
+	old, err := c.retrieveWithOptions("key", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		close(start)
+		buf := make([]byte, 8)
+		for {
+			if _, err := old.Seek(0, io.SeekStart); errors.Is(err, os.ErrClosed) {
+				return
+			} else if err != nil {
+				t.Error(err)
+				return
+			}
+			n, err := old.Read(buf)
+			if errors.Is(err, os.ErrClosed) {
+				return
+			}
+			if err != nil || string(buf[:n]) != "original" {
+				t.Errorf("closed reader exposed reused storage: %q, %v", buf[:n], err)
+				return
+			}
+		}
+	}()
+	<-start
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Store(integrityFeatureResource("replaced"), "key"); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := c.retrieveWithOptions("key", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fresh.Close() }()
+	<-done
+	if _, err := old.Read(make([]byte, 1)); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("read after reuse: %v", err)
+	}
+}
+
+func TestSnapshotSkipsLegacyDiskBody(t *testing.T) {
+	cache, err := NewDiskCacheWithConfig(t.TempDir(), &CacheConfig{VerifiedSnapshotMaxBytes: 64, VerifiedSnapshotBudgetBytes: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cache.Close() }()
+	c := cache.(*cache)
+	if err := c.Store(integrityFeatureResource("legacy"), "key"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.retrieveWithOptions("key", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Close() }()
+	got, err := io.ReadAll(res)
+	if err != nil || string(got) != "legacy" || c.snapshots.activeBytes != 0 || c.snapshots.idleBytes != 0 {
+		t.Fatalf("legacy retrieval: %q, %v", got, err)
+	}
+}
