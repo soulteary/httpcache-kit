@@ -1,11 +1,11 @@
 # Go Report Card
 
-**Grade: A+** (100.0%)
+**Grade: A+** (99.7%)
 
 | Metric | Value |
 | ------ | ----- |
-| Files | 92 |
-| Issues | 0 |
+| Files | 94 |
+| Issues | 2 |
 
 ## Checks
 
@@ -13,12 +13,19 @@
 | ----- | ----- |
 | gofmt | 100% |
 | go_vet | 100% |
-| gocyclo | 100% |
+| gocyclo | 97% |
 | ineffassign | 100% |
 | license | 100% |
 | misspell | 100% |
 
-No issues found. Nice work!
+## Issues
+
+### gocyclo
+
+- `informational_validation_test.go`
+  - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
+- `informational_response_test.go`
+  - Line 18: cyclomatic complexity 28 for function TestEarlyHintsThroughReverseProxy
 
 ---
 
