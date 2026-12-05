@@ -1,11 +1,11 @@
 # Go Report Card
 
-**Grade: A+** (99.7%)
+**Grade: A+** (99.3%)
 
 | Metric | Value |
 | ------ | ----- |
-| Files | 94 |
-| Issues | 2 |
+| Files | 100 |
+| Issues | 6 |
 
 ## Checks
 
@@ -13,7 +13,7 @@
 | ----- | ----- |
 | gofmt | 100% |
 | go_vet | 100% |
-| gocyclo | 97% |
+| gocyclo | 94% |
 | ineffassign | 100% |
 | license | 100% |
 | misspell | 100% |
@@ -22,10 +22,19 @@
 
 ### gocyclo
 
-- `informational_validation_test.go`
-  - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
+- `verified_hit_http_test.go`
+  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
 - `informational_response_test.go`
   - Line 18: cyclomatic complexity 28 for function TestEarlyHintsThroughReverseProxy
+- `informational_validation_test.go`
+  - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
+- `snapshot_test.go`
+  - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
+  - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
+- `cache.go`
+  - Line 1123: cyclomatic complexity 19 for function (*cache).retrievePublished
+- `request_lookup_test.go`
+  - Line 85: cyclomatic complexity 17 for function TestVaryDiscoveryRejectsChangedMetadata
 
 ---
 
