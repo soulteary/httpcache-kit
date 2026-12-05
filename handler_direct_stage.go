@@ -1,0 +1,200 @@
+package httpcache
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+)
+
+type responseStageKey struct{}
+
+// A slot belongs to one upstream call of one miss. Transport retries may
+// produce several responses, only one of which reaches the handler.
+type responseStageSlot struct {
+	provider DirectStageProvider
+	budget   StagingBudget
+
+	mu       sync.Mutex
+	response *http.Response
+	body     *SealedBody
+	final    bool
+	done     bool
+}
+
+// NewResponseStage creates an optional file for a transport that must spool
+// the response before returning it (for example, to verify its digest).
+// The context must descend from the upstream request the Handler supplied.
+// ErrDirectStageUnavailable means the transport can use its ordinary spool.
+// Admission errors are returned to the caller without trying a second lease.
+func NewResponseStage(ctx context.Context, spoolDir string, kind StageKind) (*DirectStage, error) {
+	slot, _ := ctx.Value(responseStageKey{}).(*responseStageSlot)
+	if slot == nil {
+		return nil, ErrDirectStageUnavailable
+	}
+	slot.mu.Lock()
+	available := !slot.final && !slot.done
+	slot.mu.Unlock()
+	if !available {
+		return nil, ErrDirectStageUnavailable
+	}
+	stage, err := slot.provider.NewDirectStage(ctx, spoolDir, kind, slot.budget)
+	if err != nil {
+		return nil, err
+	}
+	stage.bindResponseSlot(slot)
+	return stage, nil
+}
+
+// OfferResponseStage transfers ownership of body to the handler on success.
+// The transport must use an independent OpenReader for response delivery,
+// and must close body itself when the offer is rejected. An offer is valid
+// only for a file created by NewResponseStage for this miss.
+func OfferResponseStage(ctx context.Context, response *http.Response, body *SealedBody) bool {
+	slot, _ := ctx.Value(responseStageKey{}).(*responseStageSlot)
+	if slot == nil || response == nil || body == nil || body.sealedReader == nil || body.responseSlot() != slot {
+		return false
+	}
+	slot.mu.Lock()
+	if slot.done || slot.final || slot.body == body {
+		slot.mu.Unlock()
+		return false
+	}
+	old := slot.body
+	slot.body, slot.response = body, response
+	slot.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return true
+}
+
+// SelectResponseStage selects an offered file for the exact final response.
+// A reverse proxy should call this from ModifyResponse, after applying its
+// response policy. Calling it with a replacement response drops an earlier
+// offer. The handler also checks the actual streamed length and digest.
+func SelectResponseStage(ctx context.Context, response *http.Response) {
+	slot, _ := ctx.Value(responseStageKey{}).(*responseStageSlot)
+	if slot == nil {
+		return
+	}
+	slot.mu.Lock()
+	slot.final = true
+	var rejected *SealedBody
+	if response == nil || response != slot.response {
+		rejected = slot.body
+		slot.response, slot.body = nil, nil
+	}
+	slot.mu.Unlock()
+	if rejected != nil {
+		_ = rejected.Close()
+	}
+}
+
+// Final headers close the offer window. A nonselected response still has its
+// own open delivery reader until the proxy has finished copying its body.
+func (s *responseStageSlot) take() *SealedBody {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	body, selected := s.body, s.final
+	s.done, s.body, s.response = true, nil, nil
+	s.mu.Unlock()
+	if !selected && body != nil {
+		_ = body.Close()
+		return nil
+	}
+	return body
+}
+
+func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Resource, source io.Reader, slot *responseStageSlot, verified *SealedBody) (ReadSeekCloser, error) {
+	singleBody := slot != nil && res.Status() == http.StatusOK &&
+		combinedHeaderValues(res.Header(), "Vary") == "" && res.Header().Get("Content-Range") == ""
+	if verified != nil {
+		if singleBody {
+			rw.commitStagingHeaders(r.Request, "MISS", true)
+			return captureVerifiedResponse(rw, res, source, verified)
+		}
+		_ = verified.Close()
+	}
+	if singleBody {
+		stage, err := h.directStages.NewDirectStage(r.Context(), h.tempDir, StageHandlerBody, h.stagingBudget)
+		if !errors.Is(err, ErrDirectStageUnavailable) {
+			rw.commitStagingHeaders(r.Request, "MISS", err == nil)
+			if err != nil {
+				return nil, err
+			}
+			return captureDirectResponse(rw, res, source, stage)
+		}
+	}
+	stage, err := newHandlerStage(r.Context(), h.tempDir, h.stagingBudget)
+	rw.commitStagingHeaders(r.Request, "MISS", err == nil)
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.Copy(&stagingWriter{ctx: r.Context(), w: stage.File, lease: stage.lease}, source)
+	if err == nil {
+		_, err = stage.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		_ = stage.Close()
+		return nil, err
+	}
+	return stage, nil
+}
+
+func captureDirectResponse(rw *responseStreamer, res *Resource, source io.Reader, stage *DirectStage) (ReadSeekCloser, error) {
+	n, err := io.Copy(stage, source)
+	if err == nil {
+		err = rw.completeResponse(res, n)
+	}
+	if err != nil {
+		_ = stage.Close()
+		return nil, err
+	}
+	body, err := stage.Seal()
+	if err != nil {
+		_ = stage.Close()
+		return nil, err
+	}
+	return body, nil
+}
+
+func captureVerifiedResponse(rw *responseStreamer, res *Resource, source io.Reader, body *SealedBody) (ReadSeekCloser, error) {
+	digest := sha256.New()
+	n, err := io.Copy(digest, source)
+	if err == nil {
+		err = rw.completeResponse(res, n)
+	}
+	if err == nil {
+		var sum [sha256.Size]byte
+		digest.Sum(sum[:0])
+		if n != body.Size() || sum != body.SHA256() {
+			err = errors.New("forwarded representation differs from verified response stage")
+		}
+	}
+	if err != nil {
+		_ = body.Close()
+		return nil, err
+	}
+	return body, nil
+}
+
+// Called only after the pipe reaches EOF, which synchronizes with the last
+// downstream Write. A short client write can follow a successful pipe write.
+func (rw *responseStreamer) completeResponse(res *Resource, n int64) error {
+	if rw.deliveryErr != nil {
+		return rw.deliveryErr
+	}
+	if res.Header().Get("Content-Length") != "" {
+		length, valid := expectedBodySize(res.Header())
+		if !valid || n != length {
+			return fmt.Errorf("received %d response bytes with Content-Length %q", n, res.Header().Get("Content-Length"))
+		}
+	}
+	return nil
+}

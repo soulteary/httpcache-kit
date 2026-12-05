@@ -1,0 +1,328 @@
+package httpcache
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"hash"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"sync/atomic"
+)
+
+// ErrDirectStageUnavailable means no response bytes have been consumed. The
+// caller may use its normal spool. A staging budget refusal is returned separately.
+var ErrDirectStageUnavailable = errors.New("direct response staging unavailable")
+
+// DirectStageProvider is an optional capability of an exclusively owned native
+// disk cache. A wrapper may forward it while retaining its ordinary StoreContext
+// checks. spoolDir and budget must describe the caller's usual response spool.
+type DirectStageProvider interface {
+	NewDirectStage(ctx context.Context, spoolDir string, kind StageKind, budget StagingBudget) (*DirectStage, error)
+}
+
+func (c *cache) NewDirectStage(ctx context.Context, spoolDir string, kind StageKind, budget StagingBudget) (*DirectStage, error) {
+	if !c.config.DirectStage || c.diskRoot == "" || c.config.DisableStagingSweep || c.config.Integrity != IntegritySHA256 {
+		return nil, ErrDirectStageUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Different quotas can have different owners, even on the same volume.
+	// Fall back rather than moving a write to a different budget or spool.
+	if (budget != nil && !reflect.ValueOf(budget).Comparable()) || budget != c.config.StagingBudget {
+		return nil, ErrDirectStageUnavailable
+	}
+	if spoolDir == "" {
+		spoolDir = os.TempDir()
+	}
+	abs, err := filepath.Abs(spoolDir)
+	if err != nil || abs != c.diskRoot {
+		return nil, ErrDirectStageUnavailable
+	}
+	dir, err := c.directStageDir()
+	if err != nil {
+		return nil, errors.Join(ErrDirectStageUnavailable, err)
+	}
+	dir, guard, err := openDirectStageDir(dir)
+	if err != nil {
+		return nil, errors.Join(ErrDirectStageUnavailable, err)
+	}
+	f, err := os.CreateTemp(dir, "body-*")
+	if err != nil {
+		return nil, errors.Join(ErrDirectStageUnavailable, err, guard.Close())
+	}
+	lease, err := newDirectStageLease(ctx, budget, kind, dir)
+	if err != nil {
+		return nil, errors.Join(err, f.Close(), os.Remove(f.Name()), guard.Close())
+	}
+	return &DirectStage{
+		writer: stagingWriter{ctx: ctx, w: f, lease: lease},
+		file:   f, hash: sha256.New(),
+		data: &directBodyFile{owner: c, path: f.Name(), lease: lease, guard: guard, refs: 1},
+	}, nil
+}
+
+// directStageDir checks the actual directories: children of a cache root can
+// be independent mounts. An EXDEV at commit still fails the store safely.
+func (c *cache) directStageDir() (string, error) {
+	root, err := os.Stat(c.diskRoot)
+	if err != nil {
+		return "", err
+	}
+	for _, prefix := range []string{stagingPrefix, bodyPrefix, headerPrefix} {
+		subdir := prefix + formatPrefix
+		path := filepath.Join(c.diskRoot, subdir)
+		info, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			if err := c.mkdirAll(subdir); err != nil {
+				return "", err
+			}
+			info, err = os.Stat(path)
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() || !sameDirectStageVolume(root, info) {
+			return "", ErrDirectStageUnavailable
+		}
+	}
+	return filepath.Join(c.diskRoot, stagingPrefix, formatPrefix), nil
+}
+
+// DirectStage is an owned, private response writer. A successful Seal transfers
+// cleanup to its result. Close aborts an unfinished stage. Neither exposes a
+// writable descriptor or a name that a caller can substitute for a cache file.
+type DirectStage struct {
+	mu             sync.Mutex
+	writer         stagingWriter
+	file           *os.File
+	data           *directBodyFile
+	hash           hash.Hash
+	size           int64
+	failed         error
+	closed, sealed bool
+}
+
+func (s *DirectStage) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, os.ErrClosed
+	}
+	if s.failed != nil {
+		return 0, s.failed
+	}
+	n, err := s.writer.Write(p)
+	if n > 0 {
+		_, _ = s.hash.Write(p[:n])
+		s.size += int64(n)
+	}
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	s.failed = err
+	return n, err
+}
+
+func (s *DirectStage) bindResponseSlot(slot *responseStageSlot) { s.data.slot = slot }
+
+// Seal closes the writer and returns a read-only snapshot of the same file.
+// On error the caller still owns the stage and must Close it.
+func (s *DirectStage) Seal() (*SealedBody, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, os.ErrClosed
+	}
+	if s.failed != nil {
+		return nil, s.failed
+	}
+	if err := s.writer.ctx.Err(); err != nil {
+		return nil, err
+	}
+	original, err := s.file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	reader, err := os.Open(s.data.path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := reader.Stat()
+	if err != nil || !os.SameFile(original, info) || !info.Mode().IsRegular() || info.Size() != s.size {
+		_ = reader.Close()
+		return nil, errors.Join(errors.New("response staging file changed before seal"), err)
+	}
+	err = s.file.Close()
+	s.file = nil
+	if err != nil {
+		_ = reader.Close()
+		s.failed = err
+		return nil, err
+	}
+	s.closed, s.sealed = true, true
+	data := s.data
+	data.reader, data.identity, data.size = reader, info, s.size
+	data.digest = [sha256.Size]byte(s.hash.Sum(nil))
+	return &SealedBody{sealedReader: data.newReader()}, nil
+}
+
+func (s *DirectStage) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sealed {
+		return nil
+	}
+	var err error
+	if s.file != nil {
+		err = s.file.Close()
+		s.file = nil
+	}
+	s.data.mu.Lock()
+	defer s.data.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		s.data.refs--
+	}
+	return errors.Join(err, s.data.cleanupLocked())
+}
+
+// SealedBody is the primary read-only reference to a complete response file.
+// A Resource carrying this body is still published through StoreContext.
+type SealedBody struct{ *sealedReader }
+
+// Size and SHA256 describe the bytes actually written to the file.
+func (s *SealedBody) Size() int64 { return s.data.size }
+
+// SHA256 returns the digest of the complete response body.
+func (s *SealedBody) SHA256() [sha256.Size]byte { return s.data.digest }
+
+func (s *SealedBody) responseSlot() *responseStageSlot { return s.data.slot }
+
+// OpenReader returns an independently positioned reference for delivery. Each
+// reader must be closed, including when its HTTP response is discarded.
+func (s *SealedBody) OpenReader() (ReadSeekCloser, error) {
+	d := s.data
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s.closed.Load() {
+		return nil, os.ErrClosed
+	}
+	d.refs++
+	return d.newReader(), nil
+}
+
+type directBodyFile struct {
+	owner    *cache
+	slot     *responseStageSlot
+	size     int64
+	digest   [sha256.Size]byte
+	identity os.FileInfo
+
+	mu      sync.Mutex
+	path    string
+	reader  *os.File
+	lease   StagingLease
+	guard   io.Closer
+	refs    int // primary body, delivery readers, and any publishing transaction
+	claimed bool
+}
+
+func (d *directBodyFile) newReader() *sealedReader {
+	return &sealedReader{section: io.NewSectionReader(d.reader, 0, d.size), data: d}
+}
+
+type sealedReader struct {
+	section *io.SectionReader
+	data    *directBodyFile
+	closed  atomic.Bool
+}
+
+func (r *sealedReader) Read(p []byte) (int, error) {
+	if r.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return r.section.Read(p)
+}
+
+func (r *sealedReader) Seek(offset int64, whence int) (int64, error) {
+	if r.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return r.section.Seek(offset, whence)
+}
+
+func (r *sealedReader) Close() error {
+	d := r.data
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !r.closed.Swap(true) {
+		d.refs--
+	}
+	return d.cleanupLocked()
+}
+
+func (d *directBodyFile) cleanupLocked() error {
+	if d.refs != 0 {
+		return nil
+	}
+	var err error
+	if d.reader != nil {
+		err = d.reader.Close()
+		d.reader = nil
+	}
+	if d.path != "" {
+		removeErr := os.Remove(d.path)
+		if removeErr != nil && !os.IsNotExist(removeErr) {
+			return errors.Join(err, removeErr)
+		}
+		d.path = ""
+		closeStageLease(d.lease)
+		d.lease = nil
+	}
+	if d.guard != nil {
+		err = errors.Join(err, d.guard.Close())
+		d.guard = nil
+	}
+	return err
+}
+
+func (s *SealedBody) claim(target string) (*stagedEntry, error) {
+	d := s.data
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if s.closed.Load() || d.claimed {
+		return nil, errors.New("sealed response is closed or already claimed")
+	}
+	info, err := os.Lstat(d.path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, d.identity) || info.Size() != d.size {
+		return nil, errors.New("sealed response changed before publication")
+	}
+	d.refs++
+	d.claimed = true
+	return &stagedEntry{tmpPath: d.path, target: target, direct: d}, nil
+}
+
+// finish releases the transaction's reference. Abandonment leaves the file
+// and its charge with any outstanding delivery readers. Rename has already
+// converted it into a persistent entry and can release its charge immediately.
+func (d *directBodyFile) finish(published bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if published {
+		d.path = ""
+		closeStageLease(d.lease)
+		d.lease = nil
+	}
+	d.refs--
+	if err := d.cleanupLocked(); err != nil {
+		debugf("failed to clean up direct response stage: %v", err)
+	}
+}

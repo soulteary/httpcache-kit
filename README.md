@@ -244,6 +244,26 @@ base body has changed without a change in length, a sound variant can still
 be served. The option defaults to false. Both optimizations use the existing
 disk format.
 
+For cold GETs, set both `CacheConfig.DirectStage` and
+`HandlerOptions.DirectStage` to let the native disk cache publish the file
+written during delivery. Both settings default to false. Set
+`HandlerOptions.TempDir` to the cache root and use `IntegritySHA256`. If
+temporary storage has a budget, pass the same budget to the cache and the
+handler. A single-key 200 response can then be stored with one body write.
+The cache header, capacity reservation and publication checks still run.
+The option supports single-instance Linux and macOS disk caches. Vary
+transactions, custom VFS backends and coordinated fills use ordinary staging.
+
+A transport that already spools responses can call `NewResponseStage` using
+the upstream request context. After writing, seal the file, verify its digest
+or length as the protocol requires, and use `OpenReader` for delivery.
+`OfferResponseStage` transfers the sealed file to the handler on success.
+Select the final response with `SelectResponseStage` after response policy
+has run. The handler checks the forwarded bytes against the sealed file.
+Unselected and abandoned files are discarded. A `DirectoryStagingBudget` can
+check space at the actual staging directory while preserving the caller's
+stage kind.
+
 `StagingBudget.NewLease(ctx, kind)` creates one temporary-copy lease.
 `Reserve(bytes)` must be nonblocking, thread-safe and all-or-nothing;
 `Release(bytes)` refunds an unused reservation and idempotent `Close()` releases
