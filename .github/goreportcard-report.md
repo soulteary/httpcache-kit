@@ -1,11 +1,11 @@
 # Go Report Card
 
-**Grade: A+** (99.3%)
+**Grade: A+** (98.9%)
 
 | Metric | Value |
 | ------ | ----- |
-| Files | 100 |
-| Issues | 6 |
+| Files | 113 |
+| Issues | 11 |
 
 ## Checks
 
@@ -13,8 +13,8 @@
 | ----- | ----- |
 | gofmt | 100% |
 | go_vet | 100% |
-| gocyclo | 94% |
 | ineffassign | 100% |
+| gocyclo | 90% |
 | license | 100% |
 | misspell | 100% |
 
@@ -22,17 +22,28 @@
 
 ### gocyclo
 
-- `verified_hit_http_test.go`
-  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
 - `informational_response_test.go`
   - Line 18: cyclomatic complexity 28 for function TestEarlyHintsThroughReverseProxy
+- `direct_stage_test.go`
+  - Line 427: cyclomatic complexity 23 for function TestDirectStageCrashRecovery
+  - Line 183: cyclomatic complexity 17 for function TestDirectStageRefusesIncompleteOrChangedCandidate
 - `informational_validation_test.go`
   - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
+- `direct_stage_transport_fd_test.go`
+  - Line 61: cyclomatic complexity 18 for function TestResponseStageDescriptorExhaustion
+- `handler_direct_capture_test.go`
+  - Line 47: cyclomatic complexity 17 for function TestDirectCaptureBoundedGroups
+- `direct_stage.go`
+  - Line 27: cyclomatic complexity 17 for function (*cache).NewDirectStage
+- `direct_stage_dir_unix_test.go`
+  - Line 52: cyclomatic complexity 16 for function TestDirectStageRecoveryRespectsLiveWriter
+- `verified_hit_http_test.go`
+  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
 - `snapshot_test.go`
   - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
   - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
 - `cache.go`
-  - Line 1123: cyclomatic complexity 19 for function (*cache).retrievePublished
+  - Line 1155: cyclomatic complexity 19 for function (*cache).retrievePublished
 - `request_lookup_test.go`
   - Line 85: cyclomatic complexity 17 for function TestVaryDiscoveryRejectsChangedMetadata
 
