@@ -488,25 +488,34 @@ func (c *cache) commitStaged(entries ...*stagedEntry) error {
 // to discard its partial publication before any reader observes it.
 func (c *cache) commitStagedLocked(entries ...*stagedEntry) error {
 	for _, e := range entries {
-		if e == nil || e.tmpPath == "" {
-			continue
+		if err := e.publishFile(); err != nil {
+			return err
 		}
-		rename := os.Rename
-		if e.direct != nil {
-			rename = e.direct.publish
-		}
-		if err := rename(e.tmpPath, e.target); err != nil {
-			return fmt.Errorf("failed to publish cache file %q: %w", e.target, err)
-		}
-		e.tmpPath = ""
-		e.published = true
-		if e.direct != nil {
+	}
+	for _, e := range entries {
+		if e != nil && e.direct != nil {
 			e.direct.finish(true)
 			e.direct = nil
 		}
-		closeStageLease(e.lease)
-		e.lease = nil
 	}
+	return nil
+}
+
+func (e *stagedEntry) publishFile() error {
+	if e == nil || e.tmpPath == "" {
+		return nil
+	}
+	rename := os.Rename
+	if e.direct != nil {
+		rename = e.direct.publish
+	}
+	if err := rename(e.tmpPath, e.target); err != nil {
+		return fmt.Errorf("failed to publish cache file %q: %w", e.target, err)
+	}
+	e.tmpPath = ""
+	e.published = true
+	closeStageLease(e.lease)
+	e.lease = nil
 	return nil
 }
 
@@ -925,6 +934,12 @@ func (c *cache) discardPreparedStore(err error, entries []*preparedCacheEntry) e
 	published := false
 	for _, entry := range entries {
 		published = published || anyPublished(entry.body, entry.header)
+		if body := entry.body; body != nil && body.published && body.direct != nil {
+			// Keep the transaction reference until rollback removes the body
+			// from its target or records the residual file in the cache ledger.
+			defer body.direct.finish(false)
+			body.direct = nil
+		}
 		c.abandonStaged(entry.body, entry.header)
 	}
 	if !published {
