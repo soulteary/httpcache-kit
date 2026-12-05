@@ -125,7 +125,8 @@ type cache struct {
 	// diskRoot is set only by NewDiskCacheWithConfig. It lets the marker
 	// snapshot use os.Rename, which the deliberately small vfs.VFS interface
 	// does not expose; custom VFS backends use the two-slot journal instead.
-	diskRoot string
+	diskRoot  string
+	snapshots snapshotPool
 
 	// generationMu orders complete stores/freshens against the FINAL timestamp
 	// of an invalidation. Invalidate first installs a visible barrier marker,
@@ -212,6 +213,7 @@ func newVFSCacheWithConfig(fs vfs.VFS, config *CacheConfig, diskRoot string) Ext
 		fs:          fs,
 		config:      config,
 		diskRoot:    diskRoot,
+		snapshots:   snapshotPool{maxBytes: config.VerifiedSnapshotMaxBytes, budget: config.VerifiedSnapshotBudgetBytes},
 		stale:       make(map[string]time.Time),
 		lruList:     list.New(),
 		lruIndex:    make(map[string]*cacheEntry),
@@ -1078,17 +1080,24 @@ func (c *cache) retrieveUncounted(key string) (*Resource, error) {
 }
 
 func (c *cache) retrieveRecorded(key string, record bool) (*Resource, error) {
-	res, err := c.retrieve(key, record)
+	return c.retrieveWithOptions(key, record, false)
+}
+
+func (c *cache) retrieveWithOptions(key string, record, snapshot bool) (*Resource, error) {
+	return c.retrieveForLookup(key, record, snapshot, false)
+}
+
+func (c *cache) retrieveForLookup(key string, record, snapshot, discovery bool) (*Resource, error) {
+	res, err := c.retrieve(key, record, snapshot, discovery)
 	return res, c.integrityResult(key, err, record)
 }
 
-func (c *cache) retrieve(key string, record bool) (*Resource, error) {
-	hashedKey := hashKey(key)
+func (c *cache) retrieve(key string, record, snapshot, discovery bool) (*Resource, error) {
 	// Generic VFS publication rewrites live files, so same-key readers wait
 	// for the complete writer transaction. Acquire this before publishMu to
 	// avoid blocking a writer's commit while waiting for its key lock.
 	if c.diskRoot == "" {
-		unlock := c.lockKeyReader(hashedKey)
+		unlock := c.lockKeyReader(hashKey(key))
 		defer unlock()
 	}
 	// Cleanup removes an expired entry and its invalidation marker as one
@@ -1106,6 +1115,13 @@ func (c *cache) retrieve(key string, record bool) (*Resource, error) {
 	c.publishMu.RLock()
 	defer c.publishMu.RUnlock()
 
+	return c.retrievePublished(key, record, snapshot, discovery)
+}
+
+// retrievePublished requires the read sides of cleanupMu and publishMu, and
+// the per-key reader lock on generic VFS backends.
+func (c *cache) retrievePublished(key string, record, snapshot, discovery bool) (*Resource, error) {
+	hashedKey := hashKey(key)
 	bodyPath := bodyPrefix + formatPrefix + hashedKey
 	storedGeneration := c.entryGeneration(hashedKey)
 	f, err := c.fs.Open(bodyPath)
@@ -1133,7 +1149,9 @@ func (c *cache) retrieve(key string, record bool) (*Resource, error) {
 		f = &headerRetainingBody{ReadSeekCloser: f, header: proof.file}
 	}
 	if meta != nil {
-		if err := verifyStoredBody(f, meta, meta.fingerprint); err != nil {
+		snapshot = snapshot && h.StatusCode == http.StatusOK && c.snapshots.maxBytes > 0 && meta.Size <= c.snapshots.maxBytes &&
+			(!discovery || combinedHeaderValues(h.Header, "Vary") == "")
+		if err := c.verifyRetrievedBody(f, meta, snapshot); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
@@ -2146,6 +2164,7 @@ func (c *cache) Purge() error {
 func (c *cache) Close() error {
 	c.closeOnce.Do(func() {
 		c.stopped = true
+		c.snapshots.close()
 		close(c.stopChan)
 		// Closing stopChan only requests shutdown. Join the cleanup loop so a
 		// caller may safely release shared dependencies (including Clock in

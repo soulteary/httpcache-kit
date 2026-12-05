@@ -576,6 +576,16 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 防御能改写缓存并重新计算摘要的攻击者。默认模式读取已有的新格式缓存时仍验证摘要，
 新的写入使用原格式。
 
+原生磁盘后端可通过 `CacheConfig.VerifiedSnapshotMaxBytes` 和
+`VerifiedSnapshotBudgetBytes` 设置请求内快照。例如分别配置 `8 << 20` 和
+`32 << 20`，完整 GET 可直接下发本次已校验的字节。单个快照最多 8 MiB，
+每个缓存实例使用中及闲置的缓冲合计最多 32 MiB。额度不足时沿用完整校验后
+回绕文件的路径。下次请求仍会重新校验磁盘内容。
+
+`HandlerOptions.VaryMetadataLookup` 默认关闭。开启后可通过经过校验的基础记录
+选择变体，发送前仍校验所选变体的完整正文。若只有未下发的基础正文发生等长改写，
+完好的变体仍可命中。两项优化均沿用现有磁盘格式。
+
 把同一个 `StagingBudget` 注入 `CacheConfig` 和 `HandlerOptions`，可以同时统计
 Handler 响应副本与原生磁盘缓存正文、头部的临时副本。`NewLease(ctx, kind)` 为每个
 副本创建租约；`Reserve(bytes)` 必须非阻塞、线程安全且全部成功或全部拒绝，

@@ -230,6 +230,20 @@ to each retrieval, so applications should select it according to their storage
 and performance needs. Existing verified entries are still verified when read
 with the default mode; new writes in that mode use the legacy format.
 
+On a native disk cache, setting `CacheConfig.VerifiedSnapshotMaxBytes`
+and `VerifiedSnapshotBudgetBytes` lets a handler serve a full GET from the
+bytes it has just verified. For example, limits of `8 << 20` and `32 << 20`
+allow individual snapshots up to 8 MiB and up to 32 MiB of active and idle
+buffers per cache. When no buffer fits, the cache verifies the file and
+rewinds it as usual. A later request verifies the stored file again.
+
+`HandlerOptions.VaryMetadataLookup` optionally reads the base entry's
+verified metadata to select a Vary variant. The selected body still passes
+its complete integrity check before the response starts. If only the unused
+base body has changed without a change in length, a sound variant can still
+be served. The option defaults to false. Both optimizations use the existing
+disk format.
+
 `StagingBudget.NewLease(ctx, kind)` creates one temporary-copy lease.
 `Reserve(bytes)` must be nonblocking, thread-safe and all-or-nothing;
 `Release(bytes)` refunds an unused reservation and idempotent `Close()` releases

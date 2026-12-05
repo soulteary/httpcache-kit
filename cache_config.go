@@ -21,6 +21,12 @@ type CacheConfig struct {
 	// IntegritySHA256 requires persisted body/metadata checksums. Legacy or
 	// damaged entries become misses; this detects corruption, not authenticity.
 	Integrity IntegrityMode
+	// VerifiedSnapshotMaxBytes limits a request-local copy of a fully verified
+	// native disk body. Both snapshot limits must be positive to enable it.
+	VerifiedSnapshotMaxBytes int64
+	// VerifiedSnapshotBudgetBytes bounds the aggregate capacity of active and
+	// reusable snapshot buffers in this cache. A full budget uses normal reads.
+	VerifiedSnapshotBudgetBytes int64
 	// StagingBudget accounts for native disk staging until commit or deletion.
 	// A custom VFS must account for its own memory/disk write buffers.
 	StagingBudget StagingBudget

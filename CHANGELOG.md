@@ -10,6 +10,15 @@ also changes the module path. The current one is
 
 ## [Unreleased]
 
+## [4.2.0] — 2026-12-06
+
+### Added
+
+- Native disk caches can use bounded, per-request snapshots to serve full
+  GET responses from the bytes that passed SHA-256 verification.
+- Handlers can opt into metadata-only Vary discovery. The selected variant
+  still undergoes full verification. The disk format is unchanged.
+
 ## [4.1.7] — 2026-12-05
 
 ### Fixed
