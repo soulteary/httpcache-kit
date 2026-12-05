@@ -32,6 +32,9 @@ func TestDirectStageBudgetGetsPhysicalDirectoryAndOriginalKind(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 	const kind StageKind = "download-verification"
+	if _, err := c.(DirectStageProvider).NewDirectStage(t.Context(), root, StageHandlerBuffer, budget); !errors.Is(err, ErrStagingBudgetExceeded) {
+		t.Fatalf("disk file charged to an in-memory buffer: %v", err)
+	}
 	candidate, err := c.(DirectStageProvider).NewDirectStage(t.Context(), root, kind, budget)
 	if err != nil {
 		t.Fatal(err)

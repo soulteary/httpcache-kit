@@ -28,6 +28,9 @@ func (c *cache) NewDirectStage(ctx context.Context, spoolDir string, kind StageK
 	if !c.config.DirectStage || c.diskRoot == "" || c.config.DisableStagingSweep || c.config.Integrity != IntegritySHA256 {
 		return nil, ErrDirectStageUnavailable
 	}
+	if kind == StageHandlerBuffer {
+		return nil, errors.Join(ErrStagingBudgetExceeded, errors.New("memory buffer cannot own a disk staging file"))
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
