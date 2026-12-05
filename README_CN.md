@@ -593,6 +593,11 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 该功能支持单实例 Linux 和 macOS 磁盘缓存。多键 Vary、自定义 VFS 和协调填充
 仍使用各自原有的暂存流程。
 
+已知长度且不少于 512 KiB 的正文在下发首块后，可用两个 64 KiB 缓冲合并写盘。
+内存通过 `StageHandlerBuffer` 计入暂存预算，磁盘写使用原正文租约。进入最后
+128 KiB 前释放缓冲。内存预留失败时继续使用传入的数据块。两条路径均对实际
+收到的字节计算 SHA-256。
+
 已经需要暂存响应的 transport 可从上游请求上下文调用 `NewResponseStage`。
 写完并封存后，按协议校验摘要或长度，用独立的 `OpenReader` 下发正文。
 `OfferResponseStage` 成功后由 handler 持有封存文件。应用在响应策略处理结束后

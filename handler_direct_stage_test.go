@@ -278,3 +278,26 @@ func TestDirectCaptureRejectsFailedDownstreamWrite(t *testing.T) {
 	checkDirectHandlerEntry(t, c, req, false, "")
 	budget.assertReleased(t)
 }
+
+type emptyDirectProvider struct{ ExtendedCache }
+
+func (emptyDirectProvider) NewDirectStage(context.Context, string, StageKind, StagingBudget) (*DirectStage, error) {
+	return nil, nil
+}
+
+func TestMissingDirectStageInForwardingCache(t *testing.T) {
+	c, budget, dir := directHandlerCache(t, 8192)
+	up := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := NewResponseStage(r.Context(), dir, StageHandlerBody); !errors.Is(err, ErrDirectStageUnavailable) {
+			t.Errorf("transport stage error = %v", err)
+		}
+		w.Header().Set("Cache-Control", "max-age=60")
+		_, _ = io.WriteString(w, "plain")
+	})
+	h := NewHandlerWithOptions(emptyDirectProvider{c}, up, &HandlerOptions{DirectStage: true, TempDir: dir, StagingBudget: budget})
+	req := httptest.NewRequest(http.MethodGet, "http://mirror.test/fallback", nil)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	h.writes.Wait()
+	checkDirectHandlerEntry(t, c, req, true, "plain")
+	budget.assertReleased(t)
+}

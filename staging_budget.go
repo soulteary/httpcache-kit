@@ -15,8 +15,10 @@ type StageKind string
 
 const (
 	StageHandlerBody StageKind = "handler-body"
-	StageCacheBody   StageKind = "cache-body"
-	StageCacheHeader StageKind = "cache-header"
+	// StageHandlerBuffer is bounded transfer memory used to group native writes.
+	StageHandlerBuffer StageKind = "handler-buffer"
+	StageCacheBody     StageKind = "cache-body"
+	StageCacheHeader   StageKind = "cache-header"
 )
 
 // ErrStagingBudgetExceeded identifies refused temporary storage admission.

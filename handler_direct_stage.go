@@ -41,11 +41,27 @@ func NewResponseStage(ctx context.Context, spoolDir string, kind StageKind) (*Di
 	if !available {
 		return nil, ErrDirectStageUnavailable
 	}
-	stage, err := slot.provider.NewDirectStage(ctx, spoolDir, kind, slot.budget)
+	stage, err := requestDirectStage(slot.provider, ctx, spoolDir, kind, slot.budget)
 	if err != nil {
 		return nil, err
 	}
 	stage.bindResponseSlot(slot)
+	return stage, nil
+}
+
+// A forwarding cache can lack the optional native capability. An empty
+// result is equivalent to the capability being unavailable.
+func requestDirectStage(provider DirectStageProvider, ctx context.Context, dir string, kind StageKind, budget StagingBudget) (*DirectStage, error) {
+	stage, err := provider.NewDirectStage(ctx, dir, kind, budget)
+	if err != nil {
+		if stage != nil {
+			err = errors.Join(err, stage.Close())
+		}
+		return nil, err
+	}
+	if stage == nil {
+		return nil, ErrDirectStageUnavailable
+	}
 	return stage, nil
 }
 
@@ -122,13 +138,17 @@ func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Re
 		_ = verified.Close()
 	}
 	if singleBody {
-		stage, err := h.directStages.NewDirectStage(r.Context(), h.tempDir, StageHandlerBody, h.stagingBudget)
+		stage, err := requestDirectStage(h.directStages, r.Context(), h.tempDir, StageHandlerBody, h.stagingBudget)
 		if !errors.Is(err, ErrDirectStageUnavailable) {
-			rw.commitStagingHeaders(r.Request, "MISS", err == nil)
 			if err != nil {
+				rw.commitStagingHeaders(r.Request, "MISS", false)
 				return nil, err
 			}
-			return captureDirectResponse(rw, res, source, stage)
+			length, _ := expectedBodySize(res.Header())
+			capture := &directResponseCapture{stage: stage, budget: h.stagingBudget, expected: length}
+			rw.directCapture = capture
+			rw.commitStagingHeaders(r.Request, "MISS", true)
+			return capture.finish(rw, res, source)
 		}
 	}
 	stage, err := newHandlerStage(r.Context(), h.tempDir, h.stagingBudget)
@@ -145,23 +165,6 @@ func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Re
 		return nil, err
 	}
 	return stage, nil
-}
-
-func captureDirectResponse(rw *responseStreamer, res *Resource, source io.Reader, stage *DirectStage) (ReadSeekCloser, error) {
-	n, err := io.Copy(stage, source)
-	if err == nil {
-		err = rw.completeResponse(res, n)
-	}
-	if err != nil {
-		_ = stage.Close()
-		return nil, err
-	}
-	body, err := stage.Seal()
-	if err != nil {
-		_ = stage.Close()
-		return nil, err
-	}
-	return body, nil
 }
 
 func captureVerifiedResponse(rw *responseStreamer, res *Resource, source io.Reader, body *SealedBody) (ReadSeekCloser, error) {

@@ -675,7 +675,7 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 	if h.directStages != nil && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 		slot = &responseStageSlot{provider: h.directStages, budget: h.stagingBudget}
 		upstreamRequest = r.WithContext(context.WithValue(r.Context(), responseStageKey{}, slot))
-		rw.trackDelivery = true
+		rw.captureReady = make(chan struct{})
 	}
 	go func() {
 		upstream.ServeHTTP(rw, upstreamRequest)
@@ -1502,7 +1502,8 @@ type responseStreamer struct {
 	// responseHeader retains the origin metadata used for cache storage.
 	clientHeader   http.Header
 	stagingTrailer bool
-	trackDelivery  bool
+	captureReady   chan struct{}
+	directCapture  *directResponseCapture
 	deliveryErr    error // written by upstream; read only after pipe EOF
 	// C is closed by WriteHeader to signal the headers' writing. headerOnce ensures it is closed at most once.
 	C          chan struct{}
@@ -1625,6 +1626,9 @@ func (rw *responseStreamer) CommitHeaders() {
 // commitStagingHeaders preserves the origin snapshot while making early
 // refusals visible and arranging a writable outcome for later refusals.
 func (rw *responseStreamer) commitStagingHeaders(req *http.Request, status string, admitted bool) {
+	if rw.captureReady != nil {
+		defer close(rw.captureReady)
+	}
 	if !rw.deferHeaders {
 		return
 	}
@@ -1675,8 +1679,25 @@ func (rw *responseStreamer) finishStaging(status string) {
 // explicitly, so nothing caught it.
 func (rw *responseStreamer) Write(b []byte) (int, error) {
 	rw.WriteHeader(http.StatusOK)
+	if rw.captureReady != nil {
+		<-rw.captureReady
+	}
+	if rw.directCapture != nil {
+		// The admitted file consumes the upstream buffer during this Write.
+		// A cache refusal must still allow the origin response to finish.
+		n, err := rw.ResponseWriter.Write(b)
+		if n != len(b) && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			rw.deliveryErr = err
+		} else {
+			rw.directCapture.append(b)
+		}
+		return n, err
+	}
 	n, err := io.MultiWriter(rw.pipeWriter, rw.ResponseWriter).Write(b)
-	if rw.trackDelivery && err != nil {
+	if rw.captureReady != nil && err != nil {
 		rw.deliveryErr = err
 	}
 	return n, err

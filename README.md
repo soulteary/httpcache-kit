@@ -254,6 +254,13 @@ The cache header, capacity reservation and publication checks still run.
 The option supports single-instance Linux and macOS disk caches. Vary
 transactions, custom VFS backends and coordinated fills use ordinary staging.
 
+For a known body of at least 512 KiB, the handler can group writes after the
+first chunk using two 64 KiB buffers. It reserves this memory through
+`StageHandlerBuffer` and keeps the body lease for disk writes. The buffers
+are released before the final 128 KiB. If the memory reservation is refused,
+the transfer continues using the incoming buffer. The digest is computed
+over the received bytes in either case.
+
 A transport that already spools responses can call `NewResponseStage` using
 the upstream request context. After writing, seal the file, verify its digest
 or length as the protocol requires, and use `OpenReader` for delivery.
