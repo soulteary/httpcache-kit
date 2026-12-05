@@ -22,30 +22,31 @@
 
 ### gocyclo
 
+- `verified_hit_http_test.go`
+  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
 - `informational_response_test.go`
   - Line 18: cyclomatic complexity 28 for function TestEarlyHintsThroughReverseProxy
 - `direct_stage_test.go`
-  - Line 427: cyclomatic complexity 23 for function TestDirectStageCrashRecovery
+  - Line 490: cyclomatic complexity 28 for function TestDirectStageCrashRecovery
+  - Line 330: cyclomatic complexity 22 for function TestDirectStageHeaderRenameRollbackRetainsReaderCharge
   - Line 183: cyclomatic complexity 17 for function TestDirectStageRefusesIncompleteOrChangedCandidate
-- `informational_validation_test.go`
-  - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
-- `direct_stage_transport_fd_test.go`
-  - Line 61: cyclomatic complexity 18 for function TestResponseStageDescriptorExhaustion
+- `snapshot_test.go`
+  - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
+  - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
 - `handler_direct_capture_test.go`
   - Line 47: cyclomatic complexity 17 for function TestDirectCaptureBoundedGroups
+- `informational_validation_test.go`
+  - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
+- `cache.go`
+  - Line 1170: cyclomatic complexity 19 for function (*cache).retrievePublished
+- `direct_stage_transport_fd_test.go`
+  - Line 61: cyclomatic complexity 18 for function TestResponseStageDescriptorExhaustion
+- `request_lookup_test.go`
+  - Line 85: cyclomatic complexity 17 for function TestVaryDiscoveryRejectsChangedMetadata
 - `direct_stage.go`
   - Line 27: cyclomatic complexity 17 for function (*cache).NewDirectStage
 - `direct_stage_dir_unix_test.go`
   - Line 52: cyclomatic complexity 16 for function TestDirectStageRecoveryRespectsLiveWriter
-- `verified_hit_http_test.go`
-  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
-- `snapshot_test.go`
-  - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
-  - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
-- `cache.go`
-  - Line 1155: cyclomatic complexity 19 for function (*cache).retrievePublished
-- `request_lookup_test.go`
-  - Line 85: cyclomatic complexity 17 for function TestVaryDiscoveryRejectsChangedMetadata
 
 ---
 
