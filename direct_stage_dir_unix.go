@@ -78,7 +78,7 @@ func (d *directStageDirectory) checkFile(path string, info os.FileInfo) error {
 		return &os.PathError{Op: "fstatat", Path: path, Err: err}
 	}
 	want := info.Sys().(*syscall.Stat_t)
-	if entry.Dev != want.Dev || entry.Ino != want.Ino || entry.Size != info.Size() || entry.Nlink != 1 {
+	if entry.Dev != want.Dev || entry.Ino != want.Ino || entry.Size != info.Size() || entry.Nlink != 1 || entry.Mtim.Nano() != info.ModTime().UnixNano() {
 		return errors.New("direct stage directory entry changed")
 	}
 	return nil

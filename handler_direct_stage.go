@@ -20,7 +20,7 @@ type responseStageSlot struct {
 
 	mu       sync.Mutex
 	response *http.Response
-	body     *SealedBody
+	body     responseStageOffer
 	final    bool
 	done     bool
 }
@@ -75,8 +75,20 @@ func requestDirectStage(provider DirectStageProvider, ctx context.Context, dir s
 // and must close body itself when the offer is rejected. An offer is valid
 // only for a file created by NewResponseStage for this miss.
 func OfferResponseStage(ctx context.Context, response *http.Response, body *SealedBody) bool {
+	if body == nil || body.sealedReader == nil {
+		return false
+	}
+	return offerStage(ctx, response, body)
+}
+
+type responseStageOffer interface {
+	io.Closer
+	responseSlot() *responseStageSlot
+}
+
+func offerStage(ctx context.Context, response *http.Response, body responseStageOffer) bool {
 	slot, _ := ctx.Value(responseStageKey{}).(*responseStageSlot)
-	if slot == nil || response == nil || body == nil || body.sealedReader == nil || body.responseSlot() != slot {
+	if slot == nil || response == nil || body.responseSlot() != slot {
 		return false
 	}
 	slot.mu.Lock()
@@ -104,7 +116,7 @@ func SelectResponseStage(ctx context.Context, response *http.Response) {
 	}
 	slot.mu.Lock()
 	slot.final = true
-	var rejected *SealedBody
+	var rejected responseStageOffer
 	if response == nil || response != slot.response {
 		rejected = slot.body
 		slot.response, slot.body = nil, nil
@@ -117,7 +129,7 @@ func SelectResponseStage(ctx context.Context, response *http.Response) {
 
 // Final headers close the offer window. A nonselected response still has its
 // own open delivery reader until the proxy has finished copying its body.
-func (s *responseStageSlot) take() *SealedBody {
+func (s *responseStageSlot) take() responseStageOffer {
 	if s == nil {
 		return nil
 	}
@@ -132,13 +144,19 @@ func (s *responseStageSlot) take() *SealedBody {
 	return body
 }
 
-func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Resource, source io.Reader, slot *responseStageSlot, verified *SealedBody) (ReadSeekCloser, error) {
+func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Resource, source io.Reader, slot *responseStageSlot, verified responseStageOffer) (ReadSeekCloser, error) {
 	singleBody := slot != nil && res.Status() == http.StatusOK &&
 		combinedHeaderValues(res.Header(), "Vary") == "" && res.Header().Get("Content-Range") == ""
 	if verified != nil {
 		if singleBody {
+			if pending, ok := verified.(*PendingBody); ok {
+				rw.pendingOutput = &forwardedDigest{hash: sha256.New()}
+				pending.armed.Store(true)
+				rw.commitStagingHeaders(r.Request, "MISS", true)
+				return capturePendingResponse(r.Context(), rw, res, source, pending)
+			}
 			rw.commitStagingHeaders(r.Request, "MISS", true)
-			return captureVerifiedResponse(rw, res, source, verified)
+			return captureVerifiedResponse(rw, res, source, verified.(*SealedBody))
 		}
 		_ = verified.Close()
 	}

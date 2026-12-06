@@ -254,12 +254,14 @@ The cache header, capacity reservation and publication checks still run.
 The option supports single-instance Linux and macOS disk caches. Vary
 transactions, custom VFS backends and coordinated fills use ordinary staging.
 
-For a known body of at least 512 KiB, the handler can group writes after the
-first chunk using two 64 KiB buffers. It reserves this memory through
-`StageHandlerBuffer` and keeps the body lease for disk writes. The buffers
-are released before the final 128 KiB. If the memory reservation is refused,
-the transfer continues using the incoming buffer. The digest is computed
-over the received bytes in either case.
+For a nonempty fixed-length response, a handler with direct staging flushes
+the admitted headers and up to 4 KiB of the first body write when the response
+writer supports flushing. For bodies of at least 512 KiB, it can group small
+writes after the first chunk using two 64 KiB buffers charged to
+`StageHandlerBuffer`. A write of 32 KiB or more ends grouping for the rest of
+the response. Grouping also ends before the final 128 KiB. If the memory
+reservation is refused, the handler uses the incoming buffer. The original
+body lease covers disk writes.
 
 Digest calculation moves into the capture path. Upstream copy buffer size
 and the cost of each disk budget check can affect client throughput even
@@ -274,6 +276,27 @@ has run. The handler checks the forwarded bytes against the sealed file.
 Unselected and abandoned files are discarded. A `DirectoryStagingBudget` can
 check space at the actual staging directory while preserving the caller's
 stage kind.
+
+For an unknown-length response without an expected digest, an application may
+call `DirectStage.DeferSHA256` before its first write. On
+`ErrDirectStageUnavailable`, the original writer remains usable. The deferred
+writer records a BLAKE3 fingerprint of the origin bytes. After a clean EOF,
+seal the writer and close the upstream body successfully. Use
+`PendingBody.OpenReader` for delivery and `OfferPendingResponseStage` to offer
+the file. To reuse a bounded HTTP transfer buffer pool, pass it to
+`PendingBody.OpenReaderWithBufferPool`. If the pool or worker limit is reached,
+verification proceeds in the caller's read loop. Select the final response as
+above. Publication requires matching source and file fingerprints, matching file
+and delivered lengths and SHA-256 digests, and a successful final write. A file
+mismatch discovered during replay can affect bytes already sent to the current
+client. Transports with an expected digest, including by-hash requests, should
+use `DirectStage.Seal` and verify before delivery.
+
+In apt-proxy's single-client comparison with direct staging enabled on both
+sides, deferred verification reduced first-body p95 by 3.76% to 23.70% and
+reduced client throughput by 4.52% to 11.41%. The four cases used 4 MiB cold
+objects, two Go scheduler settings and two disk-probe settings.
+[apt-proxy measurement details](https://github.com/soulteary/apt-proxy/pull/215)
 
 `StagingBudget.NewLease(ctx, kind)` creates one temporary-copy lease.
 `Reserve(bytes)` must be nonblocking, thread-safe and all-or-nothing;

@@ -3,6 +3,7 @@ package httpcache
 import (
 	"errors"
 	"io"
+	"net/http"
 )
 
 const (
@@ -14,12 +15,35 @@ const (
 // The upstream goroutine owns a capture until it closes the response pipe.
 // The handler then finishes queued writes before reporting staging admission.
 type directResponseCapture struct {
-	stage    *DirectStage
-	budget   StagingBudget
-	expected int64
-	received int64
-	groups   *captureGroups
-	err      error
+	stage      *DirectStage
+	budget     StagingBudget
+	expected   int64
+	received   int64
+	flushFirst bool
+	skipGroups bool
+	groups     *captureGroups
+	err        error
+}
+
+// Flush the beginning of a large write before the rest can block on the client.
+func (c *directResponseCapture) writeClient(w http.ResponseWriter, b []byte) (int, error) {
+	if !c.flushFirst || len(b) == 0 {
+		return w.Write(b)
+	}
+	c.flushFirst = false
+	first := min(len(b), 4<<10)
+	n, err := w.Write(b[:first])
+	if n != first && err == nil {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = http.NewResponseController(w).Flush()
+	}
+	if err != nil || n == len(b) {
+		return n, err
+	}
+	m, err := w.Write(b[n:])
+	return n + m, err
 }
 
 func (c *directResponseCapture) append(b []byte) {
@@ -29,8 +53,14 @@ func (c *directResponseCapture) append(b []byte) {
 	// Deliver and write the first chunk before doing any extra work. Also use
 	// the caller's own buffer for the tail: a known body of N bytes must fit
 	// with N bytes of temporary quota, including any grouped writes.
+	// A network write of at least half a capture chunk already amortizes
+	// the file write. Avoid copying subsequent large writes into the
+	// capture queue and handing each one to two additional goroutines.
+	if len(b) >= captureChunkSize/2 {
+		c.skipGroups = true
+	}
 	var grouped bool
-	if c.received > 0 && c.expected >= 4*captureCapacity &&
+	if !c.skipGroups && c.received > 0 && c.expected >= 4*captureCapacity &&
 		int64(len(b)) <= c.expected-c.received-captureCapacity {
 		grouped = true
 	}
@@ -39,7 +69,7 @@ func (c *directResponseCapture) append(b []byte) {
 		if c.groups == nil {
 			// Optional memory was not admitted. Stream the entire remainder
 			// directly, without retrying a buffer reservation on each chunk.
-			c.expected = 0
+			c.skipGroups = true
 		}
 	}
 	if !grouped && c.groups != nil {

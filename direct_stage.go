@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -104,10 +103,15 @@ type DirectStage struct {
 	writer         stagingWriter
 	file           *os.File
 	data           *directBodyFile
-	hash           hash.Hash
+	hash           stageDigest
 	size           int64
 	failed         error
 	closed, sealed bool
+}
+
+type stageDigest interface {
+	io.Writer
+	Sum([]byte) []byte
 }
 
 func (s *DirectStage) Write(p []byte) (int, error) {
@@ -146,6 +150,15 @@ func (s *DirectStage) openReader() error {
 func (s *DirectStage) Seal() (*SealedBody, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	reader, err := s.sealLocked()
+	if err != nil {
+		return nil, err
+	}
+	s.data.digest = [sha256.Size]byte(s.hash.Sum(nil))
+	return &SealedBody{sealedReader: reader}, nil
+}
+
+func (s *DirectStage) sealLocked() (*sealedReader, error) {
 	if s.closed {
 		return nil, os.ErrClosed
 	}
@@ -175,13 +188,16 @@ func (s *DirectStage) Seal() (*SealedBody, error) {
 	s.closed, s.sealed = true, true
 	data := s.data
 	data.identity, data.size = info, s.size
-	data.digest = [sha256.Size]byte(s.hash.Sum(nil))
-	return &SealedBody{sealedReader: data.newReader()}, nil
+	return data.newReader(), nil
 }
 
 func (s *DirectStage) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.closeLocked()
+}
+
+func (s *DirectStage) closeLocked() error {
 	if s.sealed {
 		return nil
 	}
@@ -235,13 +251,14 @@ type directBodyFile struct {
 	digest   [sha256.Size]byte
 	identity os.FileInfo
 
-	mu      sync.Mutex
-	path    string
-	reader  *os.File
-	lease   StagingLease
-	guard   *directStageDirectory
-	refs    int // primary body, delivery readers, and any publishing transaction
-	claimed bool
+	mu        sync.Mutex
+	path      string
+	reader    *os.File
+	lease     StagingLease
+	tailLease StagingLease
+	guard     *directStageDirectory
+	refs      int // primary body, delivery readers, and any publishing transaction
+	claimed   bool
 }
 
 func (d *directBodyFile) newReader() *sealedReader {
@@ -278,11 +295,17 @@ func (r *sealedReader) Close() error {
 	return d.cleanupLocked()
 }
 
+func (d *directBodyFile) releaseTailLocked() {
+	closeStageLease(d.tailLease)
+	d.tailLease = nil
+}
+
 func (d *directBodyFile) cleanupLocked() error {
 	if d.refs != 0 {
 		return nil
 	}
 	var err error
+	d.releaseTailLocked()
 	if d.path != "" {
 		if err := d.guard.discard(d.path, d.reader); err != nil {
 			return err
@@ -325,7 +348,7 @@ func (s *SealedBody) claim(target string) (*stagedEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || !os.SameFile(info, d.identity) || info.Size() != d.size {
+	if !info.Mode().IsRegular() || !os.SameFile(info, d.identity) || info.Size() != d.size || !info.ModTime().Equal(d.identity.ModTime()) {
 		return nil, errors.New("sealed response changed before publication")
 	}
 	d.refs++

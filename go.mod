@@ -8,12 +8,14 @@ require (
 	github.com/soulteary/metrics-kit/v3 v3.0.9
 	github.com/soulteary/vfs-kit v1.4.7
 	golang.org/x/sys v0.50.0
+	lukechampine.com/blake3 v1.5.3
 )
 
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect

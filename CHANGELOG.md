@@ -10,6 +10,23 @@ also changes the module path. The current one is
 
 ## [Unreleased]
 
+## [4.4.0] — 2026-12-06
+
+### Added
+
+- Transports that spool unknown-length responses can opt into
+  `DirectStage.DeferSHA256`. It fingerprints the origin body with BLAKE3.
+  During delivery, the handler verifies the file fingerprint and compares the
+  file and downstream SHA-256 digests before cache publication.
+- `PendingBody.OpenReaderWithBufferPool` can reuse a bounded HTTP transfer
+  buffer. Verification runs synchronously when a buffer or worker is unavailable.
+
+### Changed
+
+- For an admitted fixed-length response, the handler flushes the headers and
+  the first body segment when the response writer supports flushing. It uses
+  incoming writes of 32 KiB or more directly and releases any grouping buffers.
+
 ## [4.3.0] — 2026-12-06
 
 ### Added

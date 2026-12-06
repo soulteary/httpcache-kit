@@ -593,10 +593,11 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 该功能支持单实例 Linux 和 macOS 磁盘缓存。多键 Vary、自定义 VFS 和协调填充
 仍使用各自原有的暂存流程。
 
-已知长度且不少于 512 KiB 的正文在下发首块后，可用两个 64 KiB 缓冲合并写盘。
-内存通过 `StageHandlerBuffer` 计入暂存预算，磁盘写使用原正文租约。进入最后
-128 KiB 前释放缓冲。内存预留失败时继续使用传入的数据块。两条路径均对实际
-收到的字节计算 SHA-256。
+对于定长且非空的响应，如果响应写入器支持刷新，handler 在暂存获准后立即刷新
+响应头，并刷新首段正文（最多 4 KiB）。正文不少于 512 KiB 时，首块之后的
+小块写入可使用两个 64 KiB 缓冲合并写盘，内存通过 `StageHandlerBuffer` 计入预算。
+一旦收到不少于 32 KiB 的写入，后续直接使用传入的数据块。进入最后 128 KiB 前
+也会结束合并。内存预留失败时直接使用传入的数据块。磁盘写入沿用原正文租约。
 
 摘要计算移到了接收正文的阶段。上游复制缓冲的大小和每次磁盘准入检查的开销
 都会影响客户端下载吞吐，即使传输加后台发布的总时间已经缩短。
@@ -606,6 +607,24 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 `OfferResponseStage` 成功后由 handler 持有封存文件。应用在响应策略处理结束后
 通过 `SelectResponseStage` 选择最终响应，handler 会核对实际转发的正文。
 `DirectoryStagingBudget` 可按实际暂存目录检查空间，并保留原写入阶段的调度优先级。
+
+对于长度未知、没有预期摘要的响应，可在首次写入前调用 `DirectStage.DeferSHA256`，
+边接收上游正文边记录 BLAKE3 指纹。若返回 `ErrDirectStageUnavailable`，原写入器
+仍可使用。读到正常 EOF 后封存文件，并确认上游正文关闭成功，再通过
+`PendingBody.OpenReader` 下发。用 `OfferPendingResponseStage` 提交候选文件，
+在响应策略处理结束后用 `SelectResponseStage` 选择最终响应。
+`PendingBody.OpenReaderWithBufferPool` 可复用有容量上限的 HTTP 传输缓冲池。
+缓冲池耗尽或校验协程数达到上限时，在调用方的读取循环中同步校验。
+
+只有文件指纹与来源一致、文件与下发正文的长度和 SHA-256 均匹配，且最后一次下发
+写入成功，缓存才会发布。如果读回文件时发现指纹不符，当前客户端可能已经收到了
+受影响的字节。对于 by-hash 等有预期摘要的请求，应使用 `DirectStage.Seal`，
+在下发前验证摘要。
+
+apt-proxy 的单客户端对照中，两侧均启用直接暂存，仅切换延后校验。四组测试使用
+4 MiB 冷缓存对象、两种 Go 调度配置和两种磁盘空间检查配置。开启后，首段正文的
+p95 延迟降低 3.76% 至 23.70%，客户端吞吐下降 4.52% 至 11.41%。
+[apt-proxy 测量详情](https://github.com/soulteary/apt-proxy/pull/215)
 
 把同一个 `StagingBudget` 注入 `CacheConfig` 和 `HandlerOptions`，可以同时统计
 Handler 响应副本与原生磁盘缓存正文、头部的临时副本。`NewLease(ctx, kind)` 为每个

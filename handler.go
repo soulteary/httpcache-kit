@@ -1504,6 +1504,7 @@ type responseStreamer struct {
 	stagingTrailer bool
 	captureReady   chan struct{}
 	directCapture  *directResponseCapture
+	pendingOutput  *forwardedDigest
 	deliveryErr    error // written by upstream; read only after pipe EOF
 	// C is closed by WriteHeader to signal the headers' writing. headerOnce ensures it is closed at most once.
 	C          chan struct{}
@@ -1650,6 +1651,14 @@ func (rw *responseStreamer) commitStagingHeaders(req *http.Request, status strin
 		}
 	}
 	rw.CommitHeaders()
+	if rw.directCapture != nil && rw.directCapture.expected > 0 {
+		err := http.NewResponseController(rw.ResponseWriter).Flush()
+		if err == nil {
+			rw.directCapture.flushFirst = true
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			rw.deliveryErr = err
+		}
+	}
 }
 
 // finishStaging is called only after the upstream has finished its writes and
@@ -1682,10 +1691,26 @@ func (rw *responseStreamer) Write(b []byte) (int, error) {
 	if rw.captureReady != nil {
 		<-rw.captureReady
 	}
+	if rw.pendingOutput != nil {
+		n, err := rw.ResponseWriter.Write(b)
+		if n != len(b) && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			rw.deliveryErr = err
+		} else {
+			rw.pendingOutput.n += int64(n)
+			_, _ = rw.pendingOutput.hash.Write(b[:n])
+		}
+		return n, err
+	}
 	if rw.directCapture != nil {
 		// The admitted file consumes the upstream buffer during this Write.
 		// A cache refusal must still allow the origin response to finish.
-		n, err := rw.ResponseWriter.Write(b)
+		if rw.deliveryErr != nil {
+			return 0, rw.deliveryErr
+		}
+		n, err := rw.directCapture.writeClient(rw.ResponseWriter, b)
 		if n != len(b) && err == nil {
 			err = io.ErrShortWrite
 		}
