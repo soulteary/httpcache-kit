@@ -125,7 +125,7 @@ func (w *failingCaptureFlush) FlushError() error {
 	if w.calls == w.failAt {
 		return w.err
 	}
-	w.ResponseRecorder.Flush()
+	w.Flush()
 	return nil
 }
 
