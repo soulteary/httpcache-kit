@@ -614,6 +614,11 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 关机时须等待后台任务结束。若等待超时，继续持有缓存和目录锁，待任务排空后释放。
 共享 by-hash 和暂存后才补全长度的下载使用原有同步接口。
 
+正文租约可实现 `FinalStagingLease`，为分多次写入的响应调度最后一次磁盘配额预留。
+下游写入端接受所选响应的最后一段正文、此前的暂存写入完成后，handler 调用
+`ReserveFinal(n)`。计费与退款沿用同一个租约。预留失败时丢弃暂存文件，尾标为
+`SKIP`。仅实现 `StagingLease` 的租约在每次写入时继续使用 `Reserve`。
+
 已经需要暂存响应的 transport 可从上游请求上下文调用 `NewResponseStage`。
 写完并封存后，按协议校验摘要或长度，用独立的 `OpenReader` 下发正文。
 `OfferResponseStage` 成功后由 handler 持有封存文件。应用在响应策略处理结束后

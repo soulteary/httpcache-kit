@@ -10,9 +10,10 @@ import (
 
 func TestFixedCloseRequiresSelectedOriginLength(t *testing.T) {
 	const body = "cold package"
-	for _, tc := range []string{"eligible", "no offer", "no selection", "replacement", "normalized unknown", "changed length", "verified body", "vary", "range", "HTTP/2", "short body"} {
+	for _, tc := range []string{"eligible", "no offer", "no selection", "replacement", "normalized unknown", "changed length", "verified body", "vary", "range", "HTTP/2", "short body", "extra after declared end"} {
 		t.Run(tc, func(t *testing.T) {
-			c, budget, dir := directHandlerCache(t, 4096)
+			budget := &finalReservationBudget{featureBudget: &featureBudget{limit: 4096}}
+			c, dir := directHandlerCacheWithBudget(t, budget)
 			upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				res := &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(body)), Request: r}
 				if tc == "normalized unknown" {
@@ -65,7 +66,11 @@ func TestFixedCloseRequiresSelectedOriginLength(t *testing.T) {
 					_, _ = io.WriteString(w, body[:3])
 					return
 				}
-				_, _ = io.WriteString(w, body)
+				_, _ = io.WriteString(w, body[:3])
+				_, _ = io.WriteString(w, body[3:])
+				if tc == "extra after declared end" {
+					_, _ = io.WriteString(w, "extra")
+				}
 			})
 			h := NewHandlerWithOptions(c, upstream, &HandlerOptions{DirectStage: true, DeferFixedStageClose: true, TempDir: dir, StagingBudget: budget})
 			req := httptest.NewRequest(http.MethodGet, "/file", nil)
@@ -84,10 +89,22 @@ func TestFixedCloseRequiresSelectedOriginLength(t *testing.T) {
 			if (got == "PENDING") != (tc == "eligible") || tc == "short body" && got != "SKIP" {
 				t.Fatalf("unexpected outcome %q", got)
 			}
-			if tc == "short body" {
+			if tc == "extra after declared end" {
+				if got != "SKIP" || dst.Body.String() != body+"extra" {
+					t.Fatalf("staging %s, body %q, ordinary reservations %v", got, dst.Body.String(), budget.ordinary)
+				}
+				checkDirectHandlerEntry(t, c, req, false, "")
+			} else if tc == "short body" {
 				checkDirectHandlerEntry(t, c, req, false, "")
 			} else if dst.Body.String() != body {
 				t.Fatalf("body %q", dst.Body.String())
+			}
+			count := 0
+			if tc == "eligible" || tc == "extra after declared end" {
+				count = 1
+			}
+			if len(budget.final) != count || count == 1 && budget.final[0] != int64(len(body)-3) {
+				t.Fatalf("unexpected final-write reservation %v", budget.final)
 			}
 			budget.assertReleased(t)
 		})

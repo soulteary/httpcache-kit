@@ -17,17 +17,23 @@ import (
 
 func directHandlerCache(t *testing.T, limit int64) (ExtendedCache, *featureBudget, string) {
 	t.Helper()
+	budget := &featureBudget{limit: limit}
+	c, dir := directHandlerCacheWithBudget(t, budget)
+	return c, budget, dir
+}
+
+func directHandlerCacheWithBudget(t *testing.T, budget StagingBudget) (ExtendedCache, string) {
+	t.Helper()
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("direct publication requires a supported native disk cache")
 	}
 	dir := t.TempDir()
-	budget := &featureBudget{limit: limit}
 	c, err := NewDiskCacheWithConfig(dir, &CacheConfig{DirectStage: true, Integrity: IntegritySHA256, StagingBudget: budget})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	return c, budget, dir
+	return c, dir
 }
 
 func TestHandlerDirectStageCapturesCompleteSingleKey(t *testing.T) {

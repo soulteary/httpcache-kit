@@ -115,6 +115,10 @@ type stageDigest interface {
 }
 
 func (s *DirectStage) Write(p []byte) (int, error) {
+	return s.write(p, nil)
+}
+
+func (s *DirectStage) write(p []byte, final FinalStagingLease) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -123,7 +127,7 @@ func (s *DirectStage) Write(p []byte) (int, error) {
 	if s.failed != nil {
 		return 0, s.failed
 	}
-	n, err := s.writer.Write(p)
+	n, err := s.writer.write(p, final)
 	if n > 0 {
 		_, _ = s.hash.Write(p[:n])
 		s.size += int64(n)

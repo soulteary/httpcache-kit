@@ -282,6 +282,13 @@ synchronously. Shutdown drains the workers. If the drain times out, keep
 the cache and its directory lock alive and wait again before releasing them.
 Use the synchronous API for by-hash or normalized unknown-length responses.
 
+A body lease can implement `FinalStagingLease` to schedule the last reservation
+of a multi-write transfer. After the downstream writer accepts the final bytes
+of the selected response and earlier staging writes have finished, the handler
+calls `ReserveFinal(n)` for that disk write. It charges and refunds bytes on
+the same lease as `Reserve`. A refusal produces a `SKIP` trailer and discards
+the stage. Leases implementing only `StagingLease` use `Reserve` for every write.
+
 Digest calculation moves into the capture path. Upstream copy buffer size
 and the cost of each disk budget check can affect client throughput even
 when the combined transfer and publication time decreases.

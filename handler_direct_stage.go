@@ -197,10 +197,13 @@ func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Re
 				return nil, err
 			}
 			length, _ := expectedBodySize(res.Header())
-			capture := &directResponseCapture{stage: stage, budget: h.stagingBudget, expected: length}
+			capture := &directResponseCapture{
+				stage: stage, budget: h.stagingBudget, expected: length,
+				fixed: fixedLength > 0 && fixedLength == length,
+			}
 			rw.directCapture = capture
 			rw.commitStagingHeaders(r.Request, "MISS", true)
-			return capture.finish(h, rw, res, source, fixedLength > 0 && fixedLength == length, r.Key)
+			return capture.finish(h, rw, res, source, r.Key)
 		}
 	}
 	stage, err := newHandlerStage(r.Context(), h.tempDir, h.stagingBudget)
