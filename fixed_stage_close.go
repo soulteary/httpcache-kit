@@ -1,0 +1,132 @@
+package httpcache
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"os"
+	"time"
+)
+
+// A frozen stage has exactly one owner. No writable stage handle survives
+// transfer. Its read anchor and lease are held until commit or cleanup.
+type fixedStageFile struct {
+	writer *os.File
+	body   *SealedBody
+}
+
+type fixedStageFence struct {
+	revision uint64
+}
+
+// StoreContext checks this while holding the generation and destination-key
+// locks. Wrappers may translate the key in StoreContext, so the native
+// destination must check its own generation after the translation.
+func (c *cache) validateFixedStage(body *SealedBody, keys []string) error {
+	if body.data.owner != c || len(keys) != 1 {
+		return errors.New("deferred response has a different publication target")
+	}
+	c.lruMutex.RLock()
+	defer c.lruMutex.RUnlock()
+	revision := body.data.fence.revision
+	entry := c.lruIndex[hashKey(keys[0])]
+	if c.purgeRevision > revision || entry != nil && entry.generation != nil && entry.generation.revision > revision {
+		return errors.New("deferred response superseded before publication")
+	}
+	return nil
+}
+
+func (s *DirectStage) freezeFixed(expected int64) (*fixedStageFile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	info, err := s.prepareSealLocked()
+	if err != nil {
+		return nil, err
+	}
+	if s.size != expected {
+		return nil, errors.New("fixed-length staging file has the wrong size")
+	}
+	if err := s.writer.ctx.Err(); err != nil {
+		return nil, err
+	}
+	d := s.data
+	d.owner.lruMutex.RLock()
+	d.fence = &fixedStageFence{revision: d.owner.revision}
+	d.owner.lruMutex.RUnlock()
+	d.identity, d.size = info, s.size
+	d.digest = [sha256.Size]byte(s.hash.Sum(nil))
+	frozen := &fixedStageFile{writer: s.file, body: &SealedBody{d.newReader()}}
+	s.file, s.writer.w, s.hash = nil, nil, nil
+	s.closed, s.sealed = true, true
+	return frozen, nil
+}
+
+func (f *fixedStageFile) seal(closeWriter func(*os.File) error) error {
+	err := closeWriter(f.writer)
+	f.writer = nil // Close can report a writeback error after releasing the fd.
+	if err != nil {
+		return err
+	}
+	d := f.body.data
+	info, err := d.reader.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, d.identity) || info.Size() != d.size || !info.ModTime().Equal(d.identity.ModTime()) {
+		return errors.New("fixed-length staging file changed after handoff")
+	}
+	return nil
+}
+
+func (h *Handler) beginFixedClose() bool {
+	select {
+	case h.fixedCloseSlots <- struct{}{}:
+		if h.beginWrite() {
+			return true
+		}
+		<-h.fixedCloseSlots
+	default:
+	}
+	return false
+}
+
+func (h *Handler) endFixedClose() {
+	<-h.fixedCloseSlots
+	h.endWrite()
+}
+
+// beginFixedClose enrolled this task before the PENDING trailer was set.
+// Only immutable request metadata crosses the handoff to the worker.
+func (h *Handler) storeFixedCapture(f *fixedStageFile, res *Resource, r *cacheRequest, complete func()) {
+	key, at := r.Key.String(), r.Time
+	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	stop := context.AfterFunc(h.fixedCloseCtx, cancel)
+	if h.Shared {
+		res.RemovePrivateHeaders()
+	}
+	go func() {
+		defer h.endFixedClose()
+		defer callComplete(complete)
+		defer cancel()
+		defer stop()
+		err := f.seal(h.closeFixedStage)
+		if err == nil {
+			err = h.fixedCloseCtx.Err()
+		}
+		if err == nil {
+			res.ReadSeekCloser = f.body
+			err = h.publishResource(ctx, res, at, key)
+		}
+		h.recordStoreResult([]string{key}, err)
+		// Removal can fail transiently. Keep the inode, quota and bounded
+		// worker slot until cleanup completes or the process exits. A retry
+		// uses the read anchor; it never reuses the writable descriptor.
+		if err := f.body.Close(); err != nil {
+			h.errorf("failed to clean deferred response file: %v", err)
+			for delay := time.Second; err != nil; delay = min(2*delay, time.Minute) {
+				time.Sleep(delay)
+				err = f.body.Close()
+			}
+		}
+	}()
+}

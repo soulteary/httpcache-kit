@@ -23,6 +23,7 @@ type directResponseCapture struct {
 	skipGroups bool
 	groups     *captureGroups
 	err        error
+	frozen     *fixedStageFile
 }
 
 // Flush the beginning of a large write before the rest can block on the client.
@@ -87,7 +88,7 @@ func (c *directResponseCapture) append(b []byte) {
 	c.received += int64(len(b))
 }
 
-func (c *directResponseCapture) finish(rw *responseStreamer, res *Resource, pipe io.Reader) (ReadSeekCloser, error) {
+func (c *directResponseCapture) finish(h *Handler, rw *responseStreamer, res *Resource, pipe io.Reader, allowFixed bool) (ReadSeekCloser, error) {
 	// The upstream writer sends this capture bytes directly; EOF still
 	// synchronizes both goroutines and propagates stream/connection failures.
 	_, err := io.Copy(io.Discard, pipe)
@@ -101,7 +102,15 @@ func (c *directResponseCapture) finish(rw *responseStreamer, res *Resource, pipe
 	if err != nil {
 		return nil, errors.Join(err, c.stage.Close())
 	}
-	sealed, err := c.stage.Seal()
+	if allowFixed && h.beginFixedClose() {
+		c.frozen, err = c.stage.freezeFixed(c.expected)
+		if err != nil {
+			h.endFixedClose()
+			return nil, errors.Join(err, c.stage.Close())
+		}
+		return nil, nil
+	}
+	sealed, err := c.stage.sealWithClose(h.closeFixedStage)
 	if err != nil {
 		return nil, errors.Join(err, c.stage.Close())
 	}

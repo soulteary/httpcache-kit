@@ -148,9 +148,13 @@ func (s *DirectStage) openReader() error {
 // Seal closes the writer and returns a read-only snapshot of the same file.
 // On error the caller still owns the stage and must Close it.
 func (s *DirectStage) Seal() (*SealedBody, error) {
+	return s.sealWithClose((*os.File).Close)
+}
+
+func (s *DirectStage) sealWithClose(closeWriter func(*os.File) error) (*SealedBody, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	reader, err := s.sealLocked()
+	reader, err := s.sealLocked(closeWriter)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +162,7 @@ func (s *DirectStage) Seal() (*SealedBody, error) {
 	return &SealedBody{sealedReader: reader}, nil
 }
 
-func (s *DirectStage) sealLocked() (*sealedReader, error) {
+func (s *DirectStage) prepareSealLocked() (os.FileInfo, error) {
 	if s.closed {
 		return nil, os.ErrClosed
 	}
@@ -179,7 +183,15 @@ func (s *DirectStage) sealLocked() (*sealedReader, error) {
 	if err != nil || !os.SameFile(original, info) || !info.Mode().IsRegular() || info.Size() != s.size {
 		return nil, errors.Join(errors.New("response staging file changed before seal"), err)
 	}
-	err = s.file.Close()
+	return info, nil
+}
+
+func (s *DirectStage) sealLocked(closeWriter func(*os.File) error) (*sealedReader, error) {
+	info, err := s.prepareSealLocked()
+	if err != nil {
+		return nil, err
+	}
+	err = closeWriter(s.file)
 	s.file = nil
 	if err != nil {
 		s.failed = err
@@ -250,6 +262,7 @@ type directBodyFile struct {
 	size     int64
 	digest   [sha256.Size]byte
 	identity os.FileInfo
+	fence    *fixedStageFence
 
 	mu        sync.Mutex
 	path      string

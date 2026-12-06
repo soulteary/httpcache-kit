@@ -263,6 +263,23 @@ the response. Grouping also ends before the final 128 KiB. If the memory
 reservation is refused, the handler uses the incoming buffer. The original
 body lease covers disk writes.
 
+For HTTP/1.1 downloads with a known, positive origin length, a transport can
+call `OfferFixedLengthResponse(ctx, response)` and select the same final
+response with `SelectResponseStage`. With `HandlerOptions.DeferFixedStageClose`,
+direct staging and a staging budget enabled, the handler can hand the completed
+file to a background writer. The client can read the terminating chunk while
+the file is closing. The `X-Cache-Staging: PENDING` trailer identifies this
+handoff. The body length, writes and SHA-256 calculation must have completed
+before handoff. A successful file close and the regular publication checks
+are required before a cache hit. A late close error counts as a failed store.
+The file retains its temporary reservation until commit or cleanup.
+
+The option defaults to false. Each handler admits up to 32 pending files,
+including running tasks. When all slots are occupied it closes the file
+synchronously. Shutdown drains the workers. If the drain times out, keep
+the cache and its directory lock alive and wait again before releasing them.
+Use the synchronous API for by-hash or normalized unknown-length responses.
+
 Digest calculation moves into the capture path. Upstream copy buffer size
 and the cost of each disk budget check can affect client throughput even
 when the combined transfer and publication time decreases.
@@ -326,7 +343,7 @@ it cannot provide immutable snapshots for custom mutable file handles.
 With a handler staging budget, admission refused before streaming is reported
 in the initial `X-Cache: SKIP` header. An admitted HTTP/1.1 or HTTP/2 response
 with a body declares the `X-Cache-Staging` trailer: read the complete body to
-observe `ADMITTED` or a later `SKIP` caused by refused reservation or failed
+observe `ADMITTED`, `PENDING` for deferred fixed-length closure, or a later `SKIP` caused by refused reservation or failed
 temporary storage. This reports only handler-body staging; asynchronous cache
 Store can still fail afterward. HTTP/1.1 budgeted responses use chunked framing
 instead of the origin's `Content-Length`; the cached origin metadata is retained.
