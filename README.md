@@ -281,10 +281,12 @@ call `DirectStage.DeferSHA256` before its first write. On
 writer records a BLAKE3 fingerprint of the origin bytes. After a clean EOF,
 seal the writer and close the upstream body successfully. Use
 `PendingBody.OpenReader` for delivery and `OfferPendingResponseStage` to offer
-the file. Select the final
-response as above. The handler verifies the file fingerprint and independently
-compares the file and downstream SHA-256 digests before publishing. A short or
-canceled delivery cannot publish the file. Transports with an expected digest,
+the file. To reuse a bounded HTTP transfer buffer pool, pass it to
+`PendingBody.OpenReaderWithBufferPool`. If the pool has no available buffer,
+verification proceeds in the caller's read loop. Select the final response as
+above. The handler verifies the file fingerprint and independently compares
+the file and downstream SHA-256 digests before publishing. A short or canceled
+delivery cannot publish the file. Transports with an expected digest,
 including by-hash requests, should use `DirectStage.Seal` and verify before
 delivery.
 

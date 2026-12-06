@@ -7,6 +7,7 @@ import (
 	"hash"
 	"io"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"runtime"
 	"sync"
@@ -19,9 +20,7 @@ import (
 // finish before delivery, but has no externally specified pre-delivery digest.
 // A content-addressed transport must continue using DirectStage.Seal.
 type DeferredStage struct {
-	stage      *DirectStage
-	sourceWork chan []byte
-	sourceDone chan struct{}
+	stage *DirectStage
 }
 
 // DeferSHA256 transfers an unused response stage to a BLAKE3 source writer.
@@ -57,61 +56,13 @@ func (s *DirectStage) DeferSHA256() (*DeferredStage, error) {
 	return &DeferredStage{stage: next}, nil
 }
 
-// Write borrows the input only until both the file write and the source
-// fingerprint are complete. Short writes and errors invalidate the stage even
-// if the worker already observed the unaccepted suffix.
-func (s *DeferredStage) Write(p []byte) (int, error) {
-	stage := s.stage
-	stage.mu.Lock()
-	defer stage.mu.Unlock()
-	if stage.closed {
-		return 0, os.ErrClosed
-	}
-	if stage.failed != nil {
-		return 0, stage.failed
-	}
-	if len(p) >= 32<<10 && s.sourceWork == nil && acquirePendingWorker() {
-		s.sourceWork = make(chan []byte)
-		s.sourceDone = make(chan struct{})
-		go func(work <-chan []byte, done chan<- struct{}, h stageDigest) {
-			defer close(done)
-			defer activePendingReaders.Add(-1)
-			for b := range work {
-				_, _ = h.Write(b)
-				done <- struct{}{}
-			}
-		}(s.sourceWork, s.sourceDone, stage.hash)
-	}
-	if s.sourceWork != nil {
-		s.sourceWork <- p
-	}
-	n, err := stage.writer.Write(p)
-	if s.sourceWork != nil {
-		<-s.sourceDone
-	} else {
-		_, _ = stage.hash.Write(p[:n])
-	}
-	stage.size += int64(n)
-	if n != len(p) && err == nil {
-		err = io.ErrShortWrite
-	}
-	stage.failed = err
-	return n, err
-}
-
-func (s *DeferredStage) stopWorkerLocked() {
-	if s.sourceWork != nil {
-		close(s.sourceWork)
-		<-s.sourceDone
-		s.sourceWork = nil
-	}
-}
+// Write records the fingerprint of bytes successfully written to the stage.
+func (s *DeferredStage) Write(p []byte) (int, error) { return s.stage.Write(p) }
 
 func (s *DeferredStage) Close() error {
 	stage := s.stage
 	stage.mu.Lock()
 	defer stage.mu.Unlock()
-	s.stopWorkerLocked()
 	if fp, ok := stage.hash.(*stageFingerprint); ok {
 		*fp = stageFingerprint{}
 	}
@@ -124,7 +75,6 @@ func (s *DeferredStage) Seal() (*PendingBody, error) {
 	stage := s.stage
 	stage.mu.Lock()
 	defer stage.mu.Unlock()
-	s.stopWorkerLocked()
 	reader, err := stage.sealLocked()
 	if err != nil {
 		return nil, err
@@ -153,6 +103,15 @@ func (p *PendingBody) Close() error                     { return p.ref.Close() }
 // OpenReader opens the single sequential delivery stream. The response must
 // close it even when a redirect or response replacement discards the stream.
 func (p *PendingBody) OpenReader() (io.ReadCloser, error) {
+	return p.OpenReaderWithBufferPool(nil)
+}
+
+// OpenReaderWithBufferPool uses an existing HTTP transfer buffer to overlap
+// file verification and delivery. The pool must be concurrency safe and
+// nonblocking; Get returns nil when no buffer is available. In that case the
+// reader verifies synchronously using the caller's slice. A nil pool selects
+// the same bounded 32 KiB copy path as OpenReader.
+func (p *PendingBody) OpenReaderWithBufferPool(pool httputil.BufferPool) (io.ReadCloser, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.delivery != nil {
@@ -165,7 +124,7 @@ func (p *PendingBody) OpenReader() (io.ReadCloser, error) {
 		return nil, os.ErrClosed
 	}
 	d.refs++
-	r := &pendingReader{pending: p, file: d.newReader(), fileSHA: sha256.New(), fileFP: p.fp}
+	r := &pendingReader{pending: p, pool: pool, file: d.newReader(), fileSHA: sha256.New(), fileFP: p.fp}
 	p.fp = nil
 	p.delivery = r
 	return r, nil
@@ -180,15 +139,15 @@ func OfferPendingResponseStage(ctx context.Context, res *http.Response, body *Pe
 	return offerStage(ctx, res, body)
 }
 
-var activePendingReaders atomic.Int64
+var activeVerificationWorkers atomic.Int64
 
-func acquirePendingWorker() bool {
+func acquireVerificationWorkers(count int64) bool {
 	for {
-		n := activePendingReaders.Load()
-		if n >= int64(runtime.GOMAXPROCS(0)) {
+		n := activeVerificationWorkers.Load()
+		if n+count > int64(runtime.GOMAXPROCS(0)) {
 			return false
 		}
-		if activePendingReaders.CompareAndSwap(n, n+1) {
+		if activeVerificationWorkers.CompareAndSwap(n, n+count) {
 			return true
 		}
 	}
@@ -197,6 +156,7 @@ func acquirePendingWorker() bool {
 type pendingReader struct {
 	pending *PendingBody
 	file    *sealedReader
+	pool    httputil.BufferPool
 
 	mu              sync.Mutex
 	started, closed bool
@@ -222,11 +182,7 @@ func (r *pendingReader) Read(p []byte) (int, error) {
 	}
 	if !r.started && r.pending.armed.Load() {
 		r.started = true
-		if acquirePendingWorker() {
-			pr, pw := io.Pipe()
-			r.pipe, r.done = pr, make(chan struct{})
-			go r.pump(pw)
-		}
+		r.startPump()
 	}
 	pr := r.pipe
 	r.mu.Unlock()
@@ -236,15 +192,40 @@ func (r *pendingReader) Read(p []byte) (int, error) {
 	return r.readFile(p)
 }
 
-// The 32 KiB transfer buffer takes the place of the handler's ordinary copy
-// buffer. The downstream writer digests its existing network buffer directly.
-// The unbuffered pipe permits verification of at most one block ahead.
-func (r *pendingReader) pump(w *io.PipeWriter) {
+// Called under mu after the handler selects this delivery. Without a pool,
+// the transfer buffer replaces the handler's ordinary 32 KiB copy buffer.
+func (r *pendingReader) startPump() {
+	if !acquireVerificationWorkers(1) {
+		return
+	}
+	var buf []byte
+	if r.pool == nil {
+		buf = make([]byte, 32<<10)
+	} else {
+		buf = r.pool.Get()
+		if len(buf) == 0 {
+			if buf != nil {
+				r.pool.Put(buf)
+			}
+			activeVerificationWorkers.Add(-1)
+			return
+		}
+	}
+	pr, pw := io.Pipe()
+	r.pipe, r.done = pr, make(chan struct{})
+	go r.pump(pw, buf)
+}
+
+// The unbuffered pipe permits at most one block of read-ahead. Return the
+// pool's exact buffer on every exit before releasing waiters in Close.
+func (r *pendingReader) pump(w *io.PipeWriter, buf []byte) {
 	defer close(r.done)
-	defer activePendingReaders.Add(-1)
-	var buf [32 << 10]byte
+	defer activeVerificationWorkers.Add(-1)
+	if r.pool != nil {
+		defer r.pool.Put(buf)
+	}
 	for {
-		n, err := r.readFile(buf[:])
+		n, err := r.readFile(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				_ = w.CloseWithError(werr)

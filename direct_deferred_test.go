@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-func deferredTestStage(t *testing.T, ctx context.Context, dir string, data []byte) (*PendingBody, io.ReadCloser) {
+func deferredTestBody(t *testing.T, ctx context.Context, dir string, data []byte) *PendingBody {
 	t.Helper()
 	d, err := NewResponseStage(ctx, dir, StageKind("verify-unknown"))
 	if err != nil {
@@ -48,6 +48,12 @@ func deferredTestStage(t *testing.T, ctx context.Context, dir string, data []byt
 	if err != nil {
 		t.Fatal(err)
 	}
+	return p
+}
+
+func deferredTestStage(t *testing.T, ctx context.Context, dir string, data []byte) (*PendingBody, io.ReadCloser) {
+	t.Helper()
+	p := deferredTestBody(t, ctx, dir, data)
 	r, err := p.OpenReader()
 	if err != nil {
 		t.Fatal(err)
@@ -280,8 +286,14 @@ func TestDeferredImplicitHeadersAndFinalWrite(t *testing.T) {
 		t.Run(fault, func(t *testing.T) {
 			c, budget, dir := directHandlerCache(t, 2<<20)
 			data := bytes.Repeat([]byte{121}, 256<<10)
+			pool := &deferredTestPool{t: t, buf: make([]byte, 128<<10)}
 			up := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				p, b := deferredTestStage(t, req.Context(), dir, data)
+				p := deferredTestBody(t, req.Context(), dir, data)
+				b, err := p.OpenReaderWithBufferPool(pool)
+				if err != nil {
+					t.Error(err)
+					return
+				}
 				defer func() {
 					if err := b.Close(); err != nil {
 						t.Error(err)
@@ -294,7 +306,7 @@ func TestDeferredImplicitHeadersAndFinalWrite(t *testing.T) {
 				}
 				SelectResponseStage(req.Context(), res)
 				w.Header().Set("Cache-Control", "max-age=3600")
-				_, err := io.Copy(w, b)
+				_, err = io.Copy(w, b)
 				if fault != "short" && err != nil {
 					t.Error(err)
 				}
@@ -331,6 +343,95 @@ func TestDeferredImplicitHeadersAndFinalWrite(t *testing.T) {
 			h.ServeHTTP(w, req)
 			h.writes.Wait()
 			checkDirectHandlerEntry(t, c, req, fault == "none", string(data))
+			if fault == "cancel" && (pool.gets != 1 || pool.puts != 1) {
+				t.Errorf("canceled request pool counts get=%d put=%d", pool.gets, pool.puts)
+			}
+			budget.assertReleased(t)
+		})
+	}
+}
+
+type deferredTestPool struct {
+	t          *testing.T
+	buf        []byte
+	held       bool
+	gets, puts int
+}
+
+func (p *deferredTestPool) Get() []byte {
+	p.gets++
+	if p.held {
+		return nil
+	}
+	p.held = true
+	return p.buf
+}
+func (p *deferredTestPool) Put(b []byte) {
+	p.puts++
+	if !p.held || len(b) != len(p.buf) || &b[0] != &p.buf[0] {
+		p.t.Error("buffer returned twice or changed identity")
+	}
+	p.held = false
+}
+
+type deferredReadError struct{ err error }
+
+func (f deferredReadError) ReadAt([]byte, int64) (int, error) { return 0, f.err }
+
+func TestDeferredBufferPoolLifecycle(t *testing.T) {
+	const block = 128 << 10
+	for _, mode := range []string{"complete", "exhausted", "close-with-unread-data", "file-read-error"} {
+		t.Run(mode, func(t *testing.T) {
+			c, budget, dir := directHandlerCache(t, 2<<20)
+			slot := &responseStageSlot{provider: c.(DirectStageProvider), budget: budget}
+			ctx := context.WithValue(t.Context(), responseStageKey{}, slot)
+			data := bytes.Repeat([]byte{42}, 3*block)
+			p := deferredTestBody(t, ctx, dir, data)
+			pool := &deferredTestPool{t: t, buf: make([]byte, block), held: mode == "exhausted"}
+			r, err := p.OpenReaderWithBufferPool(pool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantErr := errors.New("test file read failed")
+			if mode == "file-read-error" {
+				p.delivery.file.section = io.NewSectionReader(deferredReadError{wantErr}, 0, int64(len(data)))
+			}
+			p.armed.Store(true)
+			switch mode {
+			case "file-read-error":
+				if _, e := io.Copy(io.Discard, r); !errors.Is(e, wantErr) {
+					t.Fatalf("read error %v", e)
+				}
+			case "close-with-unread-data":
+				var one [1]byte
+				if _, e := io.ReadFull(r, one[:]); e != nil {
+					t.Fatal(e)
+				}
+			default:
+				got, e := io.ReadAll(r)
+				if e != nil || !bytes.Equal(got, data) {
+					t.Fatalf("incorrect delivery; size %d, err %v", len(got), e)
+				}
+			}
+			if e := r.Close(); e != nil {
+				t.Fatal(e)
+			}
+			if e := r.Close(); e != nil {
+				t.Fatal(e)
+			}
+			if e := p.Close(); e != nil {
+				t.Fatal(e)
+			}
+			if pool.gets != 1 {
+				t.Fatalf("pool Get calls %d", pool.gets)
+			}
+			if mode == "exhausted" {
+				if p.delivery.pipe != nil || pool.puts != 0 || !pool.held {
+					t.Fatal("exhaustion did not select synchronous verification")
+				}
+			} else if p.delivery.pipe == nil || pool.puts != 1 || pool.held {
+				t.Fatalf("borrowed buffer lifecycle: pipe=%t puts=%d held=%t", p.delivery.pipe != nil, pool.puts, pool.held)
+			}
 			budget.assertReleased(t)
 		})
 	}

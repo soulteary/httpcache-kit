@@ -2,6 +2,7 @@ package httpcache
 
 import (
 	"math/bits"
+	"runtime"
 
 	"lukechampine.com/blake3/guts"
 )
@@ -50,15 +51,38 @@ func (f *stageFingerprint) tailNode(flags uint32) guts.Node {
 	return guts.Node{CV: cv, Block: guts.PadBlock(f.tail[:f.used]), Counter: f.chunks, BlockLen: uint32(f.used), Flags: flags}
 }
 
+// appendBatches reduces an aligned, power-of-two subtree from the caller's
+// slice. Upstream SIMD can compress its independent batches concurrently.
+// Additional goroutines share the request worker limit. Only CVs are retained.
+func (f *stageFingerprint) appendBatches(p []byte) int {
+	const batch = guts.MaxSIMD * guts.ChunkSize
+	const baseHeight = 4 // log2(guts.MaxSIMD)
+	const maxBatches = 8
+	height := min(bits.Len(uint(min(len(p)/batch, maxBatches)))-1, bits.TrailingZeros64(f.chunks/guts.MaxSIMD))
+	count := 1 << height
+	extra := max(0, min(count/2, runtime.GOMAXPROCS(0))-1)
+	if count > 1 && (extra == 0 || acquireVerificationWorkers(int64(extra))) {
+		var cvs [maxBatches][8]uint32
+		guts.CompressBuffers(cvs[:count], p[:count*batch], &guts.IV, f.chunks, 0)
+		if extra != 0 {
+			activeVerificationWorkers.Add(-int64(extra))
+		}
+		f.appendTree(guts.MergeEigentree(cvs[:count], &guts.IV, 0), baseHeight+height)
+		return count * batch
+	}
+	node := guts.CompressBuffer((*[batch]byte)(p), batch, &guts.IV, f.chunks, 0)
+	f.appendTree(node, baseHeight)
+	return batch
+}
+
 func (f *stageFingerprint) Write(p []byte) (int, error) {
 	const batch = guts.MaxSIMD * guts.ChunkSize
 	n := len(p)
 	for len(p) != 0 {
 		if f.used == 0 && f.blocks == 0 && len(p) >= guts.ChunkSize {
 			if f.chunks%guts.MaxSIMD == 0 && len(p) >= batch {
-				node := guts.CompressBuffer((*[batch]byte)(p), batch, &guts.IV, f.chunks, 0)
-				f.appendTree(node, bits.TrailingZeros(guts.MaxSIMD))
-				p = p[batch:]
+				consumed := f.appendBatches(p)
+				p = p[consumed:]
 			} else {
 				f.appendTree(guts.CompressSlice(p[:guts.ChunkSize], &guts.IV, f.chunks, 0), 0)
 				p = p[guts.ChunkSize:]

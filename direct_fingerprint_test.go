@@ -8,7 +8,7 @@ import (
 )
 
 func TestStageFingerprintMatchesBLAKE3(t *testing.T) {
-	for _, size := range []int{0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 3072, 4096, 5120, 16383, 16384, 16385, 32768, 98304, 123457} {
+	for _, size := range []int{0, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 3072, 4096, 5120, 16383, 16384, 16385, 32768, 98304, 123457, 262144, 393339} {
 		data := make([]byte, size)
 		for i := range data {
 			data[i] = byte(i*157 ^ i>>2 ^ i>>8)
