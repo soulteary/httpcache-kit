@@ -126,12 +126,27 @@ func (h *Handler) endFixedClose() {
 	h.endWrite()
 }
 
+// A pending store retains request values after client EOF. Its cancellation
+// parent is the handler, so a shutdown abort reaches it before Shutdown returns.
+type fixedStoreContext struct {
+	context.Context
+	request context.Context
+}
+
+func (c fixedStoreContext) Value(key any) any {
+	// The lifetime context owns its cancellation state, including Cause.
+	if v := c.Context.Value(key); v != nil {
+		return v
+	}
+	return c.request.Value(key)
+}
+
 // beginFixedClose enrolled this task before the PENDING trailer was set.
 // Only immutable request metadata crosses the handoff to the worker.
 func (h *Handler) storeFixedCapture(f *fixedStageFile, res *Resource, r *cacheRequest, complete func()) {
 	key, at := r.Key.String(), r.Time
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
-	stop := context.AfterFunc(h.fixedCloseCtx, cancel)
+	lifetime, cancel := context.WithCancel(h.fixedCloseCtx)
+	ctx := fixedStoreContext{Context: lifetime, request: r.Context()}
 	if h.Shared {
 		res.RemovePrivateHeaders()
 	}
@@ -139,7 +154,6 @@ func (h *Handler) storeFixedCapture(f *fixedStageFile, res *Resource, r *cacheRe
 		defer h.endFixedClose()
 		defer callComplete(complete)
 		defer cancel()
-		defer stop()
 		err := f.seal(h.closeFixedStage)
 		if err == nil {
 			err = h.fixedCloseCtx.Err()
