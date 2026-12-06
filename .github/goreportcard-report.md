@@ -1,11 +1,11 @@
 # Go Report Card
 
-**Grade: A+** (98.9%)
+**Grade: A+** (98.7%)
 
 | Metric | Value |
 | ------ | ----- |
-| Files | 113 |
-| Issues | 11 |
+| Files | 117 |
+| Issues | 13 |
 
 ## Checks
 
@@ -14,7 +14,7 @@
 | gofmt | 100% |
 | go_vet | 100% |
 | ineffassign | 100% |
-| gocyclo | 90% |
+| gocyclo | 88% |
 | license | 100% |
 | misspell | 100% |
 
@@ -22,6 +22,8 @@
 
 ### gocyclo
 
+- `direct_deferred.go`
+  - Line 301: cyclomatic complexity 16 for function capturePendingResponse
 - `verified_hit_http_test.go`
   - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
 - `informational_response_test.go`
@@ -30,21 +32,24 @@
   - Line 490: cyclomatic complexity 28 for function TestDirectStageCrashRecovery
   - Line 330: cyclomatic complexity 22 for function TestDirectStageHeaderRenameRollbackRetainsReaderCharge
   - Line 183: cyclomatic complexity 17 for function TestDirectStageRefusesIncompleteOrChangedCandidate
-- `snapshot_test.go`
-  - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
-  - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
-- `handler_direct_capture_test.go`
-  - Line 47: cyclomatic complexity 17 for function TestDirectCaptureBoundedGroups
+- `direct_deferred_test.go`
+  - Line 381: cyclomatic complexity 21 for function TestDeferredBufferPoolLifecycle
+  - Line 284: cyclomatic complexity 17 for function TestDeferredImplicitHeadersAndFinalWrite
 - `informational_validation_test.go`
   - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
 - `cache.go`
   - Line 1170: cyclomatic complexity 19 for function (*cache).retrievePublished
 - `direct_stage_transport_fd_test.go`
   - Line 61: cyclomatic complexity 18 for function TestResponseStageDescriptorExhaustion
+- `direct_stage.go`
+  - Line 26: cyclomatic complexity 17 for function (*cache).NewDirectStage
+- `snapshot_test.go`
+  - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
+  - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
 - `request_lookup_test.go`
   - Line 85: cyclomatic complexity 17 for function TestVaryDiscoveryRejectsChangedMetadata
-- `direct_stage.go`
-  - Line 27: cyclomatic complexity 17 for function (*cache).NewDirectStage
+- `handler_direct_capture_test.go`
+  - Line 160: cyclomatic complexity 17 for function TestDirectCaptureBoundedGroups
 - `direct_stage_dir_unix_test.go`
   - Line 52: cyclomatic complexity 16 for function TestDirectStageRecoveryRespectsLiveWriter
 
