@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -42,6 +44,117 @@ func (l *captureTestLease) Reserve(n int64) error {
 		return ErrStagingBudgetExceeded
 	}
 	return l.StagingLease.Reserve(n)
+}
+
+type captureFlushRecorder struct {
+	*httptest.ResponseRecorder
+	offsets []int
+}
+
+func (w *captureFlushRecorder) Flush() {
+	w.offsets = append(w.offsets, w.Body.Len())
+	w.ResponseRecorder.Flush()
+}
+
+func TestDirectCaptureLargeWritesUseIncomingBuffer(t *testing.T) {
+	const size = 2 << 20
+	c, budget, dir := directHandlerCache(t, size+1024)
+	data := make([]byte, size)
+	for i := range data {
+		data[i] = byte(i*47 + i/19)
+	}
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Cache-Control", "max-age=3600")
+		for _, block := range [][]byte{data[:4096], data[4096 : 1<<20], data[1<<20:]} {
+			if _, err := w.Write(block); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	h := NewHandlerWithOptions(c, upstream, &HandlerOptions{DirectStage: true, StagingBudget: budget, TempDir: dir})
+	req := httptest.NewRequest(http.MethodGet, "http://mirror.test/large-writes", nil)
+	dst := &captureFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(dst, req)
+	h.writes.Wait()
+	if !bytes.Equal(dst.Body.Bytes(), data) {
+		t.Fatal("client body changed")
+	}
+	checkDirectHandlerEntry(t, c, req, true, string(data))
+	budget.assertReleased(t)
+	if !slices.Equal(dst.offsets, []int{0, 4 << 10}) {
+		t.Fatalf("flushes after %v bytes", dst.offsets)
+	}
+	if slices.Contains(budget.kinds, StageHandlerBuffer) {
+		t.Fatalf("large writes allocated a capture buffer: %v", budget.kinds)
+	}
+}
+
+func TestFixedResponseKeepsNormalFlushPolicyWithDirectStageOff(t *testing.T) {
+	c, budget, dir := directHandlerCache(t, 1<<20)
+	body := strings.Repeat("x", 32<<10)
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.Header().Set("Cache-Control", "max-age=3600")
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Error(err)
+		}
+	})
+	h := NewHandlerWithOptions(c, upstream, &HandlerOptions{StagingBudget: budget, TempDir: dir})
+	req := httptest.NewRequest(http.MethodGet, "http://mirror.test/fixed", nil)
+	dst := &captureFlushRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(dst, req)
+	h.writes.Wait()
+	if dst.Body.String() != body || len(dst.offsets) != 0 {
+		t.Fatalf("default handler wrote %d bytes with flushes at %v", dst.Body.Len(), dst.offsets)
+	}
+	checkDirectHandlerEntry(t, c, req, true, body)
+	budget.assertReleased(t)
+}
+
+type failingCaptureFlush struct {
+	*httptest.ResponseRecorder
+	failAt int
+	calls  int
+	err    error
+}
+
+func (w *failingCaptureFlush) FlushError() error {
+	w.calls++
+	if w.calls == w.failAt {
+		return w.err
+	}
+	w.ResponseRecorder.Flush()
+	return nil
+}
+
+func TestDirectCaptureStartupFlushFailureAbandonsPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		call, sent int
+	}{{"headers", 1, 0}, {"first body", 2, 4 << 10}} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := bytes.Repeat([]byte("h"), 64<<10)
+			c, budget, dir := directHandlerCache(t, int64(len(data))+1024)
+			failure := errors.New("client flush failed")
+			dst := &failingCaptureFlush{ResponseRecorder: httptest.NewRecorder(), failAt: tc.call, err: failure}
+			var writeErr error
+			h := NewHandlerWithOptions(c, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Header().Set("Cache-Control", "max-age=3600")
+				_, writeErr = w.Write(data)
+			}), &HandlerOptions{DirectStage: true, StagingBudget: budget, TempDir: dir})
+			req := httptest.NewRequest(http.MethodGet, "http://mirror.test/failed-flush", nil)
+			h.ServeHTTP(dst, req)
+			h.writes.Wait()
+			if !errors.Is(writeErr, failure) || dst.Body.Len() != tc.sent {
+				t.Fatalf("client got %d bytes; write error %v", dst.Body.Len(), writeErr)
+			}
+			checkDirectHandlerEntry(t, c, req, false, "")
+			budget.assertReleased(t)
+		})
+	}
 }
 
 func TestDirectCaptureBoundedGroups(t *testing.T) {
