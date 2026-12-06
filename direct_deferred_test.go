@@ -27,7 +27,11 @@ func deferredTestStage(t *testing.T, ctx context.Context, dir string, data []byt
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if _, err = d.Write([]byte{1}); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("old writer: %v", err)
 	}
@@ -222,7 +226,11 @@ func TestDeferredFileSHAAdvancesDuringBlockedClientWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() {
+		if err := res.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	var first [1]byte
 	if _, err = io.ReadFull(res.Body, first[:]); err != nil || first[0] != data[0] {
 		t.Fatalf("first byte %x, %v", first, err)
@@ -274,7 +282,11 @@ func TestDeferredImplicitHeadersAndFinalWrite(t *testing.T) {
 			data := bytes.Repeat([]byte{121}, 256<<10)
 			up := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				p, b := deferredTestStage(t, req.Context(), dir, data)
-				defer b.Close()
+				defer func() {
+					if err := b.Close(); err != nil {
+						t.Error(err)
+					}
+				}()
 				res := &http.Response{StatusCode: 200, Body: b}
 				if !OfferPendingResponseStage(req.Context(), res, p) {
 					t.Error("offer refused")

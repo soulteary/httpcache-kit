@@ -318,7 +318,11 @@ type forwardedDigest struct {
 }
 
 func capturePendingResponse(ctx context.Context, rw *responseStreamer, res *Resource, source io.Reader, body *PendingBody) (ReadSeekCloser, error) {
-	defer body.Close()
+	defer func() {
+		if err := body.Close(); err != nil {
+			debugf("failed to release pending response stage: %v", err)
+		}
+	}()
 	// Writes bypass the original capture pipe. Its EOF still synchronizes the
 	// final client Write with the handler, including short-write failures.
 	var marker [1]byte
