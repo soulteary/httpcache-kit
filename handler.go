@@ -112,6 +112,7 @@ type Handler struct {
 	missCoordinator    MissCoordinator
 	varyMetadataLookup bool
 	directStages       DirectStageProvider
+	fixedStageKeys     FixedStageKeyProvider
 	fixedCloseSlots    chan struct{}
 	closeFixedStage    func(*os.File) error
 	fixedCloseCtx      context.Context
@@ -188,6 +189,9 @@ func NewHandlerWithOptions(cache Cache, upstream http.Handler, opts *HandlerOpti
 			h.directStages, _ = cache.(DirectStageProvider)
 			h.closeFixedStage = (*os.File).Close
 			if opts.DeferFixedStageClose && opts.StagingBudget != nil && h.directStages != nil {
+				h.fixedStageKeys, _ = cache.(FixedStageKeyProvider)
+			}
+			if h.fixedStageKeys != nil {
 				h.fixedCloseSlots = make(chan struct{}, 32)
 				h.fixedCloseCtx, h.abortFixedCloses = context.WithCancel(context.Background())
 			}

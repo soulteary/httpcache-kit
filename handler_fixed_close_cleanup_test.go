@@ -6,7 +6,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -131,4 +135,138 @@ func TestFixedCloseRetriesCleanupWithReservation(t *testing.T) {
 		t.Fatalf("after cleanup: slots=%d releases=%d writer closes=%d", len(h.fixedCloseSlots), budget.bodyCloses.Load(), closes.Load())
 	}
 	b.assertReleased(t)
+}
+
+// The newer object or the invalidation marker may disappear before the
+// pending writer returns. Neither event makes the older candidate current.
+func TestFixedCloseAfterSupersedingStateIsRemoved(t *testing.T) {
+	for _, kind := range []string{"evicted replacement", "expired replacement", "expired invalidation"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			budget := &featureBudget{limit: 2 << 20}
+			backend, err := NewDiskCacheWithConfig(dir, &CacheConfig{
+				DirectStage: true, Integrity: IntegritySHA256, StagingBudget: budget,
+				MaxSize: 4096, TTL: time.Hour, StaleMapTTL: time.Hour,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := backend.(*cache)
+			t.Cleanup(func() { _ = c.Close() })
+			h := NewHandlerWithOptions(c, &fixedCloseOrigin{body: "obsolete"}, &HandlerOptions{
+				DirectStage: true, DeferFixedStageClose: true, TempDir: dir, StagingBudget: budget,
+			})
+			started, release := holdFirstFixedClose(t, h)
+			req := httptest.NewRequest(http.MethodGet, "/object", nil)
+			key := NewRequestKey(req).String()
+			dst := fetchFixedRecorder(h, "/object")
+			if dst.Header().Get(CacheStagingHeader) != "PENDING" {
+				t.Fatal(dst.Header())
+			}
+			<-started
+			future := Clock().Add(2 * time.Hour)
+			if kind == "expired invalidation" {
+				c.Invalidate(key)
+				if n := c.cleanupStaleMap(future); n != 1 {
+					t.Fatalf("expired %d markers", n)
+				}
+			} else {
+				newer := strings.Repeat("n", 2500)
+				if err := c.Store(storedResource(newer), key); err != nil {
+					t.Fatal(err)
+				}
+				checkDirectHandlerEntry(t, c, req, true, newer)
+				if kind == "expired replacement" {
+					n, _, complete := c.cleanupTTLExpired(future)
+					if n != 1 || !complete {
+						t.Fatalf("expired %d objects, complete=%t", n, complete)
+					}
+				} else if err := c.Store(storedResource(strings.Repeat("u", 3000)), "another"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkDirectHandlerEntry(t, c, req, false, "")
+			release()
+			h.writes.Wait()
+			checkDirectHandlerEntry(t, c, req, false, "")
+			budget.assertReleased(t)
+		})
+	}
+}
+
+func TestFixedCloseIndependentPublications(t *testing.T) {
+	const body = "independent package"
+	dir := t.TempDir()
+	b := &featureBudget{limit: 1 << 20}
+	c := directCache(t, dir, b)
+	h := NewHandlerWithOptions(c, &fixedCloseOrigin{body: body}, &HandlerOptions{
+		DirectStage: true, DeferFixedStageClose: true, StagingBudget: b, TempDir: dir,
+	})
+	release := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(func() { resume(); h.writes.Wait() })
+	h.closeFixedStage = func(f *os.File) error { <-release; return f.Close() }
+	paths := make([]string, cap(h.fixedCloseSlots))
+	for i := range paths {
+		paths[i] = fmt.Sprintf("/object-%d", i)
+		w := fetchFixedRecorder(h, paths[i])
+		if w.Header().Get(CacheStagingHeader) != "PENDING" {
+			t.Fatal(w.Header())
+		}
+	}
+	c.Invalidate("unrelated")
+	resume()
+	h.writes.Wait()
+	for _, path := range paths {
+		checkDirectHandlerEntry(t, c, httptest.NewRequest(http.MethodGet, path, nil), true, body)
+	}
+	if n := len(c.fixedStages); n != 0 {
+		t.Fatalf("retained %d completed handoffs", n)
+	}
+	b.assertReleased(t)
+}
+
+type mismatchedFixedKey struct{ *cache }
+
+func (mismatchedFixedKey) FixedStageStoreKey(key string) string { return "wrong:" + key }
+
+func TestFixedCloseRejectsMismatchedNativeKey(t *testing.T) {
+	dir := t.TempDir()
+	b := &featureBudget{limit: 4096}
+	c := directCache(t, dir, b)
+	h := NewHandlerWithOptions(mismatchedFixedKey{c}, &fixedCloseOrigin{body: "candidate"}, &HandlerOptions{
+		DirectStage: true, DeferFixedStageClose: true, StagingBudget: b, TempDir: dir,
+	})
+	w := fetchFixedRecorder(h, "/object")
+	if w.Header().Get(CacheStagingHeader) != "PENDING" {
+		t.Fatal(w.Header())
+	}
+	h.writes.Wait()
+	checkDirectHandlerEntry(t, c, httptest.NewRequest(http.MethodGet, "/object", nil), false, "")
+	if n := len(c.fixedStages); n != 0 {
+		t.Fatalf("retained %d failed handoffs", n)
+	}
+	b.assertReleased(t)
+}
+
+func TestFixedStageFenceSharedByOverlappingHandoffs(t *testing.T) {
+	c := directCache(t, t.TempDir(), &featureBudget{limit: 1 << 20})
+	a := c.watchFixedStage("object")
+	b := c.watchFixedStage("object")
+	c.releaseFixedStage(a)
+	if c.fixedStages["object"] != b {
+		t.Fatal("releasing one candidate disabled another pending writer")
+	}
+	if err := c.Store(storedResource("replacement"), "object"); err != nil {
+		t.Fatal(err)
+	}
+	next := c.watchFixedStage("object")
+	c.releaseFixedStage(b)
+	if next == b || c.fixedStages["object"] != next {
+		t.Fatal("the superseded writer released a later handoff")
+	}
+	c.releaseFixedStage(next)
+	if len(c.fixedStages) != 0 {
+		t.Fatal("references remain after all candidates finished")
+	}
 }

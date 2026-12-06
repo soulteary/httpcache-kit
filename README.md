@@ -272,7 +272,9 @@ the file is closing. The `X-Cache-Staging: PENDING` trailer identifies this
 handoff. The body length, writes and SHA-256 calculation must have completed
 before handoff. A successful file close and the regular publication checks
 are required before a cache hit. A late close error counts as a failed store.
-The file retains its temporary reservation until commit or cleanup.
+The file retains its temporary reservation until commit or cleanup. A cache
+wrapper must implement `FixedStageKeyProvider` and return the native key it
+uses in `StoreContext` to enable deferred close.
 
 The option defaults to false. Each handler admits up to 32 pending files,
 including running tasks. When all slots are occupied it closes the file

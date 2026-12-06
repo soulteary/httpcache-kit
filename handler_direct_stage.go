@@ -200,7 +200,7 @@ func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Re
 			capture := &directResponseCapture{stage: stage, budget: h.stagingBudget, expected: length}
 			rw.directCapture = capture
 			rw.commitStagingHeaders(r.Request, "MISS", true)
-			return capture.finish(h, rw, res, source, fixedLength > 0 && fixedLength == length)
+			return capture.finish(h, rw, res, source, fixedLength > 0 && fixedLength == length, r.Key)
 		}
 	}
 	stage, err := newHandlerStage(r.Context(), h.tempDir, h.stagingBudget)

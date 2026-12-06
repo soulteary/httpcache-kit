@@ -111,7 +111,7 @@ type cacheEntry struct {
 
 // A nonzero-sized identity distinguishes successful publications even when
 // Clock returns equal or decreasing timestamps. It never enters disk records.
-type cacheGeneration struct{ revision uint64 }
+type cacheGeneration struct{ _ byte }
 
 type cacheKeyWriter struct {
 	mu    sync.RWMutex
@@ -160,11 +160,11 @@ type cache struct {
 	staleMutex      sync.RWMutex
 
 	// LRU tracking
-	lruList                 *list.List             // front = most recently used
-	lruIndex                map[string]*cacheEntry // hashedKey -> entry
-	lruMutex                sync.RWMutex
-	totalSize               int64
-	revision, purgeRevision uint64 // ordered under lruMutex with entry generations
+	lruList     *list.List             // front = most recently used
+	lruIndex    map[string]*cacheEntry // hashedKey -> entry
+	lruMutex    sync.RWMutex
+	totalSize   int64
+	fixedStages map[string]*fixedStageFence // handoffs awaiting publication, under lruMutex
 	// Admission reserves growth until publication updates totalSize. Even a
 	// zero-growth reservation protects an entry being replaced or freshened.
 	reservations map[string]int64
@@ -1265,6 +1265,12 @@ func (c *cache) Invalidate(keys ...string) {
 	c.generationMu.Lock()
 	defer c.generationMu.Unlock()
 
+	c.lruMutex.Lock()
+	for _, key := range keys {
+		delete(c.fixedStages, key)
+	}
+	c.lruMutex.Unlock()
+
 	c.staleMutex.Lock()
 	defer c.staleMutex.Unlock()
 	now := Clock()
@@ -1692,8 +1698,8 @@ func (c *cache) trackEntry(key, hashedKey string, size int64, storedAt time.Time
 	c.lruMutex.Lock()
 	defer c.lruMutex.Unlock()
 	c.releaseReservationLocked(hashedKey)
-	c.revision++
-	generation := &cacheGeneration{revision: c.revision}
+	delete(c.fixedStages, key)
+	generation := &cacheGeneration{}
 
 	if storedAt.IsZero() {
 		storedAt = Clock()
@@ -2187,8 +2193,7 @@ func (c *cache) Purge() error {
 
 	c.lruMutex.Lock()
 	defer c.lruMutex.Unlock()
-	c.revision++
-	c.purgeRevision = c.revision
+	c.fixedStages = nil
 
 	// Remove all entries. If any backing file remains, retain every stale
 	// marker: it is still needed to keep that residual entry stale on restart.

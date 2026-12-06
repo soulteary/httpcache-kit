@@ -88,7 +88,7 @@ func (c *directResponseCapture) append(b []byte) {
 	c.received += int64(len(b))
 }
 
-func (c *directResponseCapture) finish(h *Handler, rw *responseStreamer, res *Resource, pipe io.Reader, allowFixed bool) (ReadSeekCloser, error) {
+func (c *directResponseCapture) finish(h *Handler, rw *responseStreamer, res *Resource, pipe io.Reader, allowFixed bool, key Key) (ReadSeekCloser, error) {
 	// The upstream writer sends this capture bytes directly; EOF still
 	// synchronizes both goroutines and propagates stream/connection failures.
 	_, err := io.Copy(io.Discard, pipe)
@@ -103,7 +103,7 @@ func (c *directResponseCapture) finish(h *Handler, rw *responseStreamer, res *Re
 		return nil, errors.Join(err, c.stage.Close())
 	}
 	if allowFixed && h.beginFixedClose() {
-		c.frozen, err = c.stage.freezeFixed(c.expected)
+		c.frozen, err = c.stage.freezeFixed(c.expected, h.fixedStageKeys.FixedStageStoreKey(key.String()))
 		if err != nil {
 			h.endFixedClose()
 			return nil, errors.Join(err, c.stage.Close())

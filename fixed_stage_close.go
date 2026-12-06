@@ -15,28 +15,61 @@ type fixedStageFile struct {
 	body   *SealedBody
 }
 
-type fixedStageFence struct {
-	revision uint64
+// FixedStageKeyProvider identifies the native key a cache passes to StoreContext.
+// A cache wrapper that rewrites keys must apply the same transformation here.
+type FixedStageKeyProvider interface {
+	FixedStageStoreKey(key string) string
 }
 
-// StoreContext checks this while holding the generation and destination-key
-// locks. Wrappers may translate the key in StoreContext, so the native
-// destination must check its own generation after the translation.
+func (*cache) FixedStageStoreKey(key string) string { return key }
+
+// Only live handoffs need a token. A successful store, invalidation or purge
+// detaches it, so even an evicted or expired replacement still fences out
+// earlier candidates. Concurrent candidates share a token until one publishes.
+type fixedStageFence struct {
+	key   string
+	users int
+}
+
+func (c *cache) watchFixedStage(key string) *fixedStageFence {
+	c.lruMutex.Lock()
+	defer c.lruMutex.Unlock()
+	if c.fixedStages == nil {
+		c.fixedStages = make(map[string]*fixedStageFence)
+	}
+	f := c.fixedStages[key]
+	if f == nil {
+		f = &fixedStageFence{key: key}
+		c.fixedStages[key] = f
+	}
+	f.users++
+	return f
+}
+
+func (c *cache) releaseFixedStage(f *fixedStageFence) {
+	c.lruMutex.Lock()
+	defer c.lruMutex.Unlock()
+	f.users--
+	if f.users == 0 && c.fixedStages[f.key] == f {
+		delete(c.fixedStages, f.key)
+	}
+}
+
+// StoreContext holds the generation and destination-key writer locks here.
 func (c *cache) validateFixedStage(body *SealedBody, keys []string) error {
-	if body.data.owner != c || len(keys) != 1 {
+	f := body.data.fence
+	if body.data.owner != c || len(keys) != 1 || keys[0] != f.key {
 		return errors.New("deferred response has a different publication target")
 	}
 	c.lruMutex.RLock()
 	defer c.lruMutex.RUnlock()
-	revision := body.data.fence.revision
-	entry := c.lruIndex[hashKey(keys[0])]
-	if c.purgeRevision > revision || entry != nil && entry.generation != nil && entry.generation.revision > revision {
+	if c.fixedStages[f.key] != f {
 		return errors.New("deferred response superseded before publication")
 	}
 	return nil
 }
 
-func (s *DirectStage) freezeFixed(expected int64) (*fixedStageFile, error) {
+func (s *DirectStage) freezeFixed(expected int64, key string) (*fixedStageFile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	info, err := s.prepareSealLocked()
@@ -50,9 +83,7 @@ func (s *DirectStage) freezeFixed(expected int64) (*fixedStageFile, error) {
 		return nil, err
 	}
 	d := s.data
-	d.owner.lruMutex.RLock()
-	d.fence = &fixedStageFence{revision: d.owner.revision}
-	d.owner.lruMutex.RUnlock()
+	d.fence = d.owner.watchFixedStage(key)
 	d.identity, d.size = info, s.size
 	d.digest = [sha256.Size]byte(s.hash.Sum(nil))
 	frozen := &fixedStageFile{writer: s.file, body: &SealedBody{d.newReader()}}
@@ -117,6 +148,7 @@ func (h *Handler) storeFixedCapture(f *fixedStageFile, res *Resource, r *cacheRe
 			res.ReadSeekCloser = f.body
 			err = h.publishResource(ctx, res, at, key)
 		}
+		f.body.data.owner.releaseFixedStage(f.body.data.fence)
 		h.recordStoreResult([]string{key}, err)
 		// Removal can fail transiently. Keep the inode, quota and bounded
 		// worker slot until cleanup completes or the process exits. A retry
