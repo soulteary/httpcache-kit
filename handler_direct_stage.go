@@ -18,11 +18,33 @@ type responseStageSlot struct {
 	provider DirectStageProvider
 	budget   StagingBudget
 
-	mu       sync.Mutex
-	response *http.Response
-	body     responseStageOffer
-	final    bool
-	done     bool
+	mu            sync.Mutex
+	response      *http.Response
+	body          responseStageOffer
+	final         bool
+	done          bool
+	allowFixed    bool
+	fixedResponse *http.Response
+	fixedLength   int64
+}
+
+// OfferFixedLengthResponse marks the original fixed-length response of an
+// ordinary download for deferred close. Call it before normalizing lengths or
+// applying replacements. The reverse proxy must also call SelectResponseStage
+// for the exact final response before committing headers. Content-addressed
+// transports and responses whose original length is unknown must not offer.
+func OfferFixedLengthResponse(ctx context.Context, response *http.Response) bool {
+	slot, _ := ctx.Value(responseStageKey{}).(*responseStageSlot)
+	if slot == nil || !slot.allowFixed || response == nil || response.StatusCode != http.StatusOK || response.ContentLength <= 0 {
+		return false
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.done || slot.final {
+		return false
+	}
+	slot.fixedResponse, slot.fixedLength = response, response.ContentLength
+	return true
 }
 
 // NewResponseStage creates an optional file for a transport that must spool
@@ -116,6 +138,10 @@ func SelectResponseStage(ctx context.Context, response *http.Response) {
 	}
 	slot.mu.Lock()
 	slot.final = true
+	if response == nil || response != slot.fixedResponse || response.ContentLength != slot.fixedLength {
+		slot.fixedLength = 0
+	}
+	slot.fixedResponse = nil
 	var rejected responseStageOffer
 	if response == nil || response != slot.response {
 		rejected = slot.body
@@ -129,22 +155,25 @@ func SelectResponseStage(ctx context.Context, response *http.Response) {
 
 // Final headers close the offer window. A nonselected response still has its
 // own open delivery reader until the proxy has finished copying its body.
-func (s *responseStageSlot) take() responseStageOffer {
+func (s *responseStageSlot) take() (responseStageOffer, int64) {
 	if s == nil {
-		return nil
+		return nil, 0
 	}
 	s.mu.Lock()
-	body, selected := s.body, s.final
+	body, selected, fixed := s.body, s.final, s.fixedLength
 	s.done, s.body, s.response = true, nil, nil
+	s.fixedResponse = nil
 	s.mu.Unlock()
-	if !selected && body != nil {
-		_ = body.Close()
-		return nil
+	if !selected {
+		if body != nil {
+			_ = body.Close()
+		}
+		return nil, 0
 	}
-	return body
+	return body, fixed
 }
 
-func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Resource, source io.Reader, slot *responseStageSlot, verified responseStageOffer) (ReadSeekCloser, error) {
+func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Resource, source io.Reader, slot *responseStageSlot, verified responseStageOffer, fixedLength int64) (ReadSeekCloser, error) {
 	singleBody := slot != nil && res.Status() == http.StatusOK &&
 		combinedHeaderValues(res.Header(), "Vary") == "" && res.Header().Get("Content-Range") == ""
 	if verified != nil {
@@ -171,7 +200,7 @@ func (h *Handler) captureResponse(rw *responseStreamer, r *cacheRequest, res *Re
 			capture := &directResponseCapture{stage: stage, budget: h.stagingBudget, expected: length}
 			rw.directCapture = capture
 			rw.commitStagingHeaders(r.Request, "MISS", true)
-			return capture.finish(rw, res, source)
+			return capture.finish(h, rw, res, source, fixedLength > 0 && fixedLength == length, r.Key)
 		}
 	}
 	stage, err := newHandlerStage(r.Context(), h.tempDir, h.stagingBudget)

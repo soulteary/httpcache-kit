@@ -602,6 +602,18 @@ IntegritySHA256` 为正文、长度、请求键、HTTP 状态和响应头，以�
 摘要计算移到了接收正文的阶段。上游复制缓冲的大小和每次磁盘准入检查的开销
 都会影响客户端下载吞吐，即使传输加后台发布的总时间已经缩短。
 
+对于上游原始长度已知且大于零的普通 HTTP/1.1 下载，transport 可调用
+`OfferFixedLengthResponse(ctx, response)`，随后用 `SelectResponseStage` 选择同一个最终响应。
+打开 `HandlerOptions.DeferFixedStageClose`、直接暂存和暂存预算后，handler 会在
+校验长度、完成写入及 SHA-256 计算后移交文件。客户端可以在文件关闭期间读完整个响应。
+尾标 `X-Cache-Staging: PENDING` 表示后台已接管。关闭成功且常规发布检查通过后
+缓存才可命中。关闭失败计入存储失败，正文配额一直保留至提交或清理完成。
+缓存包装器需实现 `FixedStageKeyProvider`，返回 `StoreContext` 实际使用的底层键，方可启用后台关闭。
+
+此开关默认关闭。每个 handler 最多接管 32 个尚未处理完的文件，满载时同步关闭。
+关机时须等待后台任务结束。若等待超时，继续持有缓存和目录锁，待任务排空后释放。
+共享 by-hash 和暂存后才补全长度的下载使用原有同步接口。
+
 已经需要暂存响应的 transport 可从上游请求上下文调用 `NewResponseStage`。
 写完并封存后，按协议校验摘要或长度，用独立的 `OpenReader` 下发正文。
 `OfferResponseStage` 成功后由 handler 持有封存文件。应用在响应策略处理结束后
@@ -645,7 +657,7 @@ Windows 使用命名文件，在关闭时删除。空间不足时继续排空上
 
 启用 Handler 暂存预算后，在正文开始前拒绝准入时，首次响应头即为 `X-Cache: SKIP`。
 HTTP/1.1 或 HTTP/2 的有正文响应在准入后声明 `X-Cache-Staging` trailer；完整读取
-正文后，可见 `ADMITTED` 或因后续预留拒绝、临时存储失败而产生的 `SKIP`。它只表示
+正文后，可见 `ADMITTED`、定长文件由后台接管时的 `PENDING`，或因后续预留拒绝、临时存储失败而产生的 `SKIP`。它只表示
 Handler 正文暂存结果，后台异步 Store 仍可能随后失败。HTTP/1.1 使用 chunked 传输
 取代上游 `Content-Length`，缓存保留上游原始元数据。HTTP/1.0 无法发送最终 trailer，
 因此启用预算时跳过暂存，并在首次响应头报告 `X-Cache: SKIP`。启用预算的 HEAD

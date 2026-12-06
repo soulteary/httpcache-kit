@@ -160,10 +160,11 @@ type cache struct {
 	staleMutex      sync.RWMutex
 
 	// LRU tracking
-	lruList   *list.List             // front = most recently used
-	lruIndex  map[string]*cacheEntry // hashedKey -> entry
-	lruMutex  sync.RWMutex
-	totalSize int64
+	lruList     *list.List             // front = most recently used
+	lruIndex    map[string]*cacheEntry // hashedKey -> entry
+	lruMutex    sync.RWMutex
+	totalSize   int64
+	fixedStages map[string]*fixedStageFence // handoffs awaiting publication, under lruMutex
 	// Admission reserves growth until publication updates totalSize. Even a
 	// zero-growth reservation protects an entry being replaced or freshened.
 	reservations map[string]int64
@@ -818,6 +819,11 @@ func (c *cache) StoreContext(ctx context.Context, res *Resource, keys ...string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if body, ok := res.ReadSeekCloser.(*SealedBody); ok && body != nil && body.sealedReader != nil && body.data.fence != nil {
+		if err := c.validateFixedStage(body, keys); err != nil {
+			return err
+		}
+	}
 	if c.responseSuperseded(res, keys) {
 		return nil
 	}
@@ -1259,6 +1265,12 @@ func (c *cache) Invalidate(keys ...string) {
 	c.generationMu.Lock()
 	defer c.generationMu.Unlock()
 
+	c.lruMutex.Lock()
+	for _, key := range keys {
+		delete(c.fixedStages, key)
+	}
+	c.lruMutex.Unlock()
+
 	c.staleMutex.Lock()
 	defer c.staleMutex.Unlock()
 	now := Clock()
@@ -1686,6 +1698,8 @@ func (c *cache) trackEntry(key, hashedKey string, size int64, storedAt time.Time
 	c.lruMutex.Lock()
 	defer c.lruMutex.Unlock()
 	c.releaseReservationLocked(hashedKey)
+	delete(c.fixedStages, key)
+	generation := &cacheGeneration{}
 
 	if storedAt.IsZero() {
 		storedAt = Clock()
@@ -1698,7 +1712,7 @@ func (c *cache) trackEntry(key, hashedKey string, size int64, storedAt time.Time
 		entry.size = size
 		entry.storedAt = storedAt
 		entry.accessedAt = storedAt
-		entry.generation = new(cacheGeneration)
+		entry.generation = generation
 		c.totalSize += size
 		// Move to front of LRU list
 		c.lruList.MoveToFront(entry.element)
@@ -1710,7 +1724,7 @@ func (c *cache) trackEntry(key, hashedKey string, size int64, storedAt time.Time
 			size:       size,
 			storedAt:   storedAt,
 			accessedAt: storedAt,
-			generation: new(cacheGeneration),
+			generation: generation,
 		}
 		entry.element = c.lruList.PushFront(entry)
 		c.lruIndex[hashedKey] = entry
@@ -2179,6 +2193,7 @@ func (c *cache) Purge() error {
 
 	c.lruMutex.Lock()
 	defer c.lruMutex.Unlock()
+	c.fixedStages = nil
 
 	// Remove all entries. If any backing file remains, retain every stale
 	// marker: it is still needed to keep that residual entry stale on restart.
