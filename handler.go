@@ -1504,6 +1504,7 @@ type responseStreamer struct {
 	stagingTrailer bool
 	captureReady   chan struct{}
 	directCapture  *directResponseCapture
+	pendingOutput  *forwardedDigest
 	deliveryErr    error // written by upstream; read only after pipe EOF
 	// C is closed by WriteHeader to signal the headers' writing. headerOnce ensures it is closed at most once.
 	C          chan struct{}
@@ -1681,6 +1682,19 @@ func (rw *responseStreamer) Write(b []byte) (int, error) {
 	rw.WriteHeader(http.StatusOK)
 	if rw.captureReady != nil {
 		<-rw.captureReady
+	}
+	if rw.pendingOutput != nil {
+		n, err := rw.ResponseWriter.Write(b)
+		if n != len(b) && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			rw.deliveryErr = err
+		} else {
+			rw.pendingOutput.n += int64(n)
+			_, _ = rw.pendingOutput.hash.Write(b[:n])
+		}
+		return n, err
 	}
 	if rw.directCapture != nil {
 		// The admitted file consumes the upstream buffer during this Write.

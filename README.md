@@ -275,6 +275,19 @@ Unselected and abandoned files are discarded. A `DirectoryStagingBudget` can
 check space at the actual staging directory while preserving the caller's
 stage kind.
 
+For an unknown-length response without an expected digest, an application may
+call `DirectStage.DeferSHA256` before its first write. On
+`ErrDirectStageUnavailable`, the original writer remains usable. The deferred
+writer records a BLAKE3 fingerprint of the origin bytes. After a clean EOF,
+seal the writer and close the upstream body successfully. Use
+`PendingBody.OpenReader` for delivery and `OfferPendingResponseStage` to offer
+the file. Select the final
+response as above. The handler verifies the file fingerprint and independently
+compares the file and downstream SHA-256 digests before publishing. A short or
+canceled delivery cannot publish the file. Transports with an expected digest,
+including by-hash requests, should use `DirectStage.Seal` and verify before
+delivery.
+
 `StagingBudget.NewLease(ctx, kind)` creates one temporary-copy lease.
 `Reserve(bytes)` must be nonblocking, thread-safe and all-or-nothing;
 `Release(bytes)` refunds an unused reservation and idempotent `Close()` releases
