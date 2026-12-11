@@ -22,50 +22,50 @@
 
 ### gocyclo
 
+- `direct_stage.go`
+  - Line 26: cyclomatic complexity 17 for function (*cache).NewDirectStage
+- `verified_hit_http_test.go`
+  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
+- `direct_stage_test.go`
+  - Line 490: cyclomatic complexity 28 for function TestDirectStageCrashRecovery
+  - Line 330: cyclomatic complexity 22 for function TestDirectStageHeaderRenameRollbackRetainsReaderCharge
+  - Line 183: cyclomatic complexity 17 for function TestDirectStageRefusesIncompleteOrChangedCandidate
 - `direct_deferred_test.go`
   - Line 381: cyclomatic complexity 21 for function TestDeferredBufferPoolLifecycle
   - Line 284: cyclomatic complexity 17 for function TestDeferredImplicitHeadersAndFinalWrite
 - `informational_validation_test.go`
   - Line 16: cyclomatic complexity 20 for function TestEarlyHintsPreserveClientPreconditionsDuringValidation
-- `handler_direct_capture.go`
-  - Line 51: cyclomatic complexity 18 for function (*directResponseCapture).append
+- `handler.go`
+  - Line 658: cyclomatic complexity 18 for function (*Handler).passUpstreamWithHandler
+- `direct_stage_transport_fd_test.go`
+  - Line 61: cyclomatic complexity 18 for function TestResponseStageDescriptorExhaustion
 - `request_lookup_test.go`
   - Line 85: cyclomatic complexity 17 for function TestVaryDiscoveryRejectsChangedMetadata
+- `handler_direct_capture_test.go`
+  - Line 160: cyclomatic complexity 17 for function TestDirectCaptureBoundedGroups
 - `informational_response_test.go`
   - Line 18: cyclomatic complexity 28 for function TestEarlyHintsThroughReverseProxy
 - `handler_fixed_close_wire_test.go`
   - Line 215: cyclomatic complexity 23 for function TestFixedClosePendingWork
   - Line 83: cyclomatic complexity 23 for function TestFixedCloseHTTPCompletion
+- `handler_fixed_close_recovery_test.go`
+  - Line 19: cyclomatic complexity 18 for function TestFixedCloseCrashAfterHTTPCompletion
+- `handler_direct_capture.go`
+  - Line 51: cyclomatic complexity 18 for function (*directResponseCapture).append
+- `direct_stage_dir_unix_test.go`
+  - Line 52: cyclomatic complexity 16 for function TestDirectStageRecoveryRespectsLiveWriter
+- `handler_fixed_close_eligibility_test.go`
+  - Line 11: cyclomatic complexity 30 for function TestFixedCloseRequiresSelectedOriginLength
 - `snapshot_test.go`
   - Line 28: cyclomatic complexity 19 for function TestSnapshotBudgetIncludesIdleAndLiveReaders
   - Line 115: cyclomatic complexity 18 for function TestSnapshotKeepsVerifiedBytesAndHeaderGeneration
-- `handler.go`
-  - Line 658: cyclomatic complexity 18 for function (*Handler).passUpstreamWithHandler
-- `direct_stage_transport_fd_test.go`
-  - Line 61: cyclomatic complexity 18 for function TestResponseStageDescriptorExhaustion
-- `handler_fixed_close_eligibility_test.go`
-  - Line 11: cyclomatic complexity 30 for function TestFixedCloseRequiresSelectedOriginLength
-- `direct_stage_test.go`
-  - Line 490: cyclomatic complexity 28 for function TestDirectStageCrashRecovery
-  - Line 330: cyclomatic complexity 22 for function TestDirectStageHeaderRenameRollbackRetainsReaderCharge
-  - Line 183: cyclomatic complexity 17 for function TestDirectStageRefusesIncompleteOrChangedCandidate
-- `handler_direct_capture_test.go`
-  - Line 160: cyclomatic complexity 17 for function TestDirectCaptureBoundedGroups
 - `direct_deferred.go`
   - Line 301: cyclomatic complexity 16 for function capturePendingResponse
-- `verified_hit_http_test.go`
-  - Line 15: cyclomatic complexity 30 for function TestVerifiedHitHTTP
 - `handler_fixed_close_cleanup_test.go`
   - Line 55: cyclomatic complexity 22 for function TestFixedCloseRetriesCleanupWithReservation
 - `cache.go`
   - Line 1176: cyclomatic complexity 19 for function (*cache).retrievePublished
   - Line 799: cyclomatic complexity 18 for function (*cache).StoreContext
-- `handler_fixed_close_recovery_test.go`
-  - Line 19: cyclomatic complexity 18 for function TestFixedCloseCrashAfterHTTPCompletion
-- `direct_stage.go`
-  - Line 26: cyclomatic complexity 17 for function (*cache).NewDirectStage
-- `direct_stage_dir_unix_test.go`
-  - Line 52: cyclomatic complexity 16 for function TestDirectStageRecoveryRespectsLiveWriter
 
 ---
 
