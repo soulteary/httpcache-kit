@@ -1,24 +1,24 @@
 {
   "schema_version": "1.0",
   "tests": {
-    "total": 518,
-    "passed": 517,
+    "total": 532,
+    "passed": 531,
     "failed": 0,
     "skipped": 1
   },
   "coverage": {
-    "covered_statements": 3366,
-    "total_statements": 3547,
-    "percentage": 94.9,
+    "covered_statements": 3502,
+    "total_statements": 3690,
+    "percentage": 94.91,
     "threshold": 0
   },
   "packages": [
     {
       "name": ".",
       "status": "pass",
-      "tests": 513,
+      "tests": 527,
       "failed": 0,
-      "coverage": 94.84
+      "coverage": 94.85
     },
     {
       "name": "prometheusmetrics",
