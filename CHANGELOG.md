@@ -10,6 +10,14 @@ also changes the module path. The current one is
 
 ## [Unreleased]
 
+## [4.4.2] — 2026-12-11
+
+### Security
+
+- Require Go 1.27.5 for the standard library security fixes.
+
+## [4.4.1] — 2026-12-11
+
 ### Added
 
 - Allow an explicitly offered, fixed-length HTTP/1.1 response to report a
