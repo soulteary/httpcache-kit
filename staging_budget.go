@@ -49,6 +49,14 @@ type StagingLease interface {
 	Close()
 }
 
+// FinalStagingLease optionally distinguishes the last direct write of a selected
+// fixed-length response. ReserveFinal has the same accounting, cancellation and
+// refund semantics as Reserve. A refusal ends staging for this response.
+type FinalStagingLease interface {
+	StagingLease
+	ReserveFinal(n int64) error
+}
+
 func newStageLease(ctx context.Context, budget StagingBudget, kind StageKind) (StagingLease, error) {
 	return newDirectStageLease(ctx, budget, kind, "")
 }
@@ -102,13 +110,21 @@ func (r *contextReader) Read(p []byte) (int, error) {
 }
 
 func (w *stagingWriter) Write(p []byte) (int, error) {
+	return w.write(p, nil)
+}
+
+func (w *stagingWriter) write(p []byte, final FinalStagingLease) (int, error) {
 	if err := w.ctx.Err(); err != nil {
 		return 0, err
 	}
-	if w.lease != nil {
-		if err := w.lease.Reserve(int64(len(p))); err != nil {
-			return 0, errors.Join(ErrStagingBudgetExceeded, err)
-		}
+	var err error
+	if final != nil {
+		err = final.ReserveFinal(int64(len(p)))
+	} else if w.lease != nil {
+		err = w.lease.Reserve(int64(len(p)))
+	}
+	if err != nil {
+		return 0, errors.Join(ErrStagingBudgetExceeded, err)
 	}
 	n, err := w.w.Write(p)
 	if w.lease != nil && n < len(p) {

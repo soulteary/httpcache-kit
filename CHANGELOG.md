@@ -10,6 +10,13 @@ also changes the module path. The current one is
 
 ## [Unreleased]
 
+### Added
+
+- Allow an explicitly offered, fixed-length HTTP/1.1 response to report a
+  `PENDING` staging trailer and finish before its cache file closes. The
+  optional handoff retains the temporary budget and publishes only after a
+  successful close. Each handler bounds pending work and drains it on shutdown.
+
 ## [4.4.0] — 2026-12-06
 
 ### Added

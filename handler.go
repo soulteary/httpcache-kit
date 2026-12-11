@@ -23,8 +23,8 @@ import (
 const (
 	CacheHeader     = "X-Cache"
 	ProxyDateHeader = "Proxy-Date"
-	// CacheStagingHeader reports synchronous handler-body staging admission.
-	// It does not report the result of the subsequent asynchronous cache Store.
+	// CacheStagingHeader reports handler-body staging admission or a PENDING
+	// handoff. Store and a deferred file close can still fail.
 	CacheStagingHeader = "X-Cache-Staging"
 )
 
@@ -58,6 +58,10 @@ type HandlerOptions struct {
 	// DirectStage allows a compatible native cache to publish a single staged body.
 	// The underlying CacheConfig must also enable DirectStage.
 	DirectStage bool
+	// DeferFixedStageClose allows a bounded set of explicitly offered HTTP/1.1
+	// fixed-length responses to finish delivery before the writable file closes.
+	// Requires DirectStage and StagingBudget. See OfferFixedLengthResponse.
+	DeferFixedStageClose bool
 	// VaryMetadataLookup permits a capable cache to select a variant from a
 	// verified discovery record without reading its unused response body.
 	VaryMetadataLookup bool
@@ -108,6 +112,11 @@ type Handler struct {
 	missCoordinator    MissCoordinator
 	varyMetadataLookup bool
 	directStages       DirectStageProvider
+	fixedStageKeys     FixedStageKeyProvider
+	fixedCloseSlots    chan struct{}
+	closeFixedStage    func(*os.File) error
+	fixedCloseCtx      context.Context
+	abortFixedCloses   context.CancelFunc
 
 	lifecycleMu sync.Mutex
 	writes      sync.WaitGroup
@@ -178,6 +187,14 @@ func NewHandlerWithOptions(cache Cache, upstream http.Handler, opts *HandlerOpti
 	if opts != nil {
 		if opts.DirectStage && opts.MissCoordinator == nil {
 			h.directStages, _ = cache.(DirectStageProvider)
+			h.closeFixedStage = (*os.File).Close
+			if opts.DeferFixedStageClose && opts.StagingBudget != nil && h.directStages != nil {
+				h.fixedStageKeys, _ = cache.(FixedStageKeyProvider)
+			}
+			if h.fixedStageKeys != nil {
+				h.fixedCloseSlots = make(chan struct{}, 32)
+				h.fixedCloseCtx, h.abortFixedCloses = context.WithCancel(context.Background())
+			}
 		}
 		h.varyMetadataLookup = opts.VaryMetadataLookup
 		h.stagingBudget, h.tempDir = opts.StagingBudget, opts.TempDir
@@ -673,7 +690,8 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 	upstreamRequest := r.Request
 	var slot *responseStageSlot
 	if h.directStages != nil && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
-		slot = &responseStageSlot{provider: h.directStages, budget: h.stagingBudget}
+		slot = &responseStageSlot{provider: h.directStages, budget: h.stagingBudget,
+			allowFixed: h.fixedCloseSlots != nil && r.ProtoMajor == 1 && r.ProtoMinor == 1}
 		upstreamRequest = r.WithContext(context.WithValue(r.Context(), responseStageKey{}, slot))
 		rw.captureReady = make(chan struct{})
 	}
@@ -693,7 +711,7 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 	res.RequestTime = t
 	// Only the response selected before the final headers can hand a file to
 	// this miss. Its delivery reader remains owned by the upstream handler.
-	verified := slot.take()
+	verified, fixedLength := slot.take()
 	if !h.canStageResponse(res, r) {
 		if verified != nil {
 			_ = verified.Close()
@@ -711,7 +729,7 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 		return
 	}
 
-	stage, err := h.captureResponse(rw, r, res, rdr, slot, verified)
+	stage, err := h.captureResponse(rw, r, res, rdr, slot, verified, fixedLength)
 	if err != nil {
 		h.debugf("temporary response storage unavailable: %v, skipping cache", err)
 		// Reserve never waits: drain the pipe to finish delivering the complete
@@ -724,7 +742,15 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 		return
 	}
 	_ = rdr.Close()
-	rw.finishStaging("ADMITTED")
+	var frozen *fixedStageFile
+	if rw.directCapture != nil {
+		frozen = rw.directCapture.frozen
+	}
+	if frozen != nil {
+		rw.finishStaging("PENDING")
+	} else {
+		rw.finishStaging("ADMITTED")
+	}
 	upstreamDuration := Clock().Sub(t)
 	res.ReadSeekCloser = stage
 
@@ -746,6 +772,10 @@ func (h *Handler) passUpstreamWithHandler(w http.ResponseWriter, r *cacheRequest
 	res.Header().Set(ProxyDateHeader, proxyDate) // so cached Resource.Age() uses receive time, not upstream Date
 
 	// Store resource in background - errors won't affect client response
+	if frozen != nil {
+		h.storeFixedCapture(frozen, res, r, complete)
+		return
+	}
 	h.storeResource(res, r, complete)
 }
 
@@ -1102,19 +1132,18 @@ func (h *Handler) storeResource(res *Resource, r *cacheRequest, complete func())
 		}
 
 		err := h.publishResource(context.WithoutCancel(r.Context()), res, r.Time, keys...)
-		if err != nil {
-			h.errorf("storing resources %#v failed with error: %s", keys, err.Error())
-			if h.metrics != nil {
-				h.metricsRef().RecordStoreOperation(false)
-			}
-		} else {
-			if h.metrics != nil {
-				h.metricsRef().RecordStoreOperation(true)
-			}
-		}
-
+		h.recordStoreResult(keys, err)
 		h.debugf("stored resources %+v in %s", keys, Clock().Sub(t))
 	}()
+}
+
+func (h *Handler) recordStoreResult(keys []string, err error) {
+	if err != nil {
+		h.errorf("storing resources %#v failed with error: %v", keys, err)
+	}
+	if h.metrics != nil {
+		h.metrics.RecordStoreOperation(err == nil)
+	}
 }
 
 // defaultStaleMarkerTTL is the handler's marker retention when
@@ -1421,6 +1450,9 @@ func (h *Handler) Shutdown(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		if h.abortFixedCloses != nil {
+			h.abortFixedCloses()
+		}
 		return ctx.Err()
 	}
 }

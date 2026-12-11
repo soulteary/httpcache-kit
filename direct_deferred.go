@@ -75,7 +75,7 @@ func (s *DeferredStage) Seal() (*PendingBody, error) {
 	stage := s.stage
 	stage.mu.Lock()
 	defer stage.mu.Unlock()
-	reader, err := stage.sealLocked()
+	reader, err := stage.sealLocked((*os.File).Close)
 	if err != nil {
 		return nil, err
 	}

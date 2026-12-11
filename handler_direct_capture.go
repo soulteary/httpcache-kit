@@ -17,12 +17,14 @@ const (
 type directResponseCapture struct {
 	stage      *DirectStage
 	budget     StagingBudget
+	fixed      bool // The transport selected the original fixed-length response.
 	expected   int64
 	received   int64
 	flushFirst bool
 	skipGroups bool
 	groups     *captureGroups
 	err        error
+	frozen     *fixedStageFile
 }
 
 // Flush the beginning of a large write before the rest can block on the client.
@@ -82,12 +84,16 @@ func (c *directResponseCapture) append(b []byte) {
 	if c.groups != nil {
 		c.err = c.groups.append(b)
 	} else {
-		_, c.err = c.stage.Write(b)
+		var final FinalStagingLease
+		if c.fixed && c.received > 0 && int64(len(b)) == c.expected-c.received {
+			final, _ = c.stage.writer.lease.(FinalStagingLease)
+		}
+		_, c.err = c.stage.write(b, final)
 	}
 	c.received += int64(len(b))
 }
 
-func (c *directResponseCapture) finish(rw *responseStreamer, res *Resource, pipe io.Reader) (ReadSeekCloser, error) {
+func (c *directResponseCapture) finish(h *Handler, rw *responseStreamer, res *Resource, pipe io.Reader, key Key) (ReadSeekCloser, error) {
 	// The upstream writer sends this capture bytes directly; EOF still
 	// synchronizes both goroutines and propagates stream/connection failures.
 	_, err := io.Copy(io.Discard, pipe)
@@ -101,7 +107,15 @@ func (c *directResponseCapture) finish(rw *responseStreamer, res *Resource, pipe
 	if err != nil {
 		return nil, errors.Join(err, c.stage.Close())
 	}
-	sealed, err := c.stage.Seal()
+	if c.fixed && h.beginFixedClose() {
+		c.frozen, err = c.stage.freezeFixed(c.expected, h.fixedStageKeys.FixedStageStoreKey(key.String()))
+		if err != nil {
+			h.endFixedClose()
+			return nil, errors.Join(err, c.stage.Close())
+		}
+		return nil, nil
+	}
+	sealed, err := c.stage.sealWithClose(h.closeFixedStage)
 	if err != nil {
 		return nil, errors.Join(err, c.stage.Close())
 	}
