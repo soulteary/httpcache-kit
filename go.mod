@@ -4,10 +4,10 @@ go 1.27.5
 
 require (
 	github.com/prometheus/client_golang v1.25.0
-	github.com/soulteary/logger-kit/v3 v3.0.9
-	github.com/soulteary/metrics-kit/v3 v3.0.9
-	github.com/soulteary/vfs-kit v1.4.7
-	golang.org/x/sys v0.50.0
+	github.com/soulteary/logger-kit/v3 v3.0.10
+	github.com/soulteary/metrics-kit/v3 v3.0.10
+	github.com/soulteary/vfs-kit v1.4.8
+	golang.org/x/sys v0.51.0
 	lukechampine.com/blake3 v1.5.3
 )
 
