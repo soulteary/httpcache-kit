@@ -30,10 +30,10 @@ github.com/prometheus/procfs v0.23.0 h1:ad+S6FTkzwaMgacKLM5h6bNKExS+DMH0YiUwXItH
 github.com/prometheus/procfs v0.23.0/go.mod h1:3AVXO0FqLafyYFU/V/IQRZlC8Rgqz8Dm/x6pKLK+RIk=
 github.com/rs/zerolog v1.35.1 h1:m7xQeoiLIiV0BCEY4Hs+j2NG4Gp2o2KPKmhnnLiazKI=
 github.com/rs/zerolog v1.35.1/go.mod h1:EjML9kdfa/RMA7h/6z6pYmq1ykOuA8/mjWaEvGI+jcw=
-github.com/soulteary/logger-kit/v3 v3.0.10 h1:VdAry/IHVjSTyeLRPwmxLlN59JT4CPjrq8PNDX/2N38=
-github.com/soulteary/logger-kit/v3 v3.0.10/go.mod h1:N1BA4JDbDnc8CXNJv6I4s0GENsc0CNxw2QAIcfOpDJ8=
-github.com/soulteary/metrics-kit/v3 v3.0.10 h1:RKG92OQDcveU8qax0UbAP4JvY8wE9aj3dHhkEU6zETE=
-github.com/soulteary/metrics-kit/v3 v3.0.10/go.mod h1:WTwlUeER2dbj7jQLanhTUN13yOID39WUQl9M5fUkNhY=
+github.com/soulteary/logger-kit/v3 v3.0.11 h1:M4t49gTPinbgov2X/KvSOcKIU6awAc0jS9uaMq0EPWI=
+github.com/soulteary/logger-kit/v3 v3.0.11/go.mod h1:0y5IZcD4s+7/X/F61RtbaTen8Tu6zIPAeReIeo1ks9U=
+github.com/soulteary/metrics-kit/v3 v3.0.11 h1:lXZRENnBZMEWht+pGaIqwT6rpom38D04Y6n6Zz7ykEE=
+github.com/soulteary/metrics-kit/v3 v3.0.11/go.mod h1:hBm1qzjWXSDtzki+E8rP31IBls5Opdyqj1amE5VOKzg=
 github.com/soulteary/vfs-kit v1.4.8 h1:Ic4w4fzmEHoy9JAVeh0RDkrVySuN2kRjttPQP6mkMaQ=
 github.com/soulteary/vfs-kit v1.4.8/go.mod h1:lAWoo++s3Utb/bZ5rdh7YrbQUUuVVX2qBo0dxMGIT5U=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
