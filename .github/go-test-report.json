@@ -7,9 +7,9 @@
     "skipped": 1
   },
   "coverage": {
-    "covered_statements": 3502,
+    "covered_statements": 3501,
     "total_statements": 3690,
-    "percentage": 94.91,
+    "percentage": 94.88,
     "threshold": 0
   },
   "packages": [
@@ -18,7 +18,7 @@
       "status": "pass",
       "tests": 527,
       "failed": 0,
-      "coverage": 94.85
+      "coverage": 94.82
     },
     {
       "name": "prometheusmetrics",
